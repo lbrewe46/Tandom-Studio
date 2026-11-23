@@ -1,3 +1,4 @@
+/* global __BUILD_STAMP__ */
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import * as XLSX from "xlsx";
 import {
@@ -8924,6 +8925,12 @@ function PlanogramVersionsBar({ planogram, allPlanograms, onCreateVersion, onOpe
   );
 }
 
+// Which build is this? Stamped in at build time (see vite.config.js) so a deployed site can be checked against the zip.
+function BuildStamp() {
+  const stamp = typeof __BUILD_STAMP__ !== "undefined" ? __BUILD_STAMP__ : "dev build";
+  return <span className="text-[10px] font-mono text-slate-500 hidden md:inline" title="Build version: commit count · commit · build time">{stamp}</span>;
+}
+
 function PlanogramEditor({ planogram, products, fixtures, performance, productSchema, planogramSchema, resetThresholds, dosTargets, stores, capacityWarningsEnabled, onAssignStores, onUpdate: onUpdateRaw, onBack, allPlanograms, onCreateVersion, onOpenVersion, onMakeLive, onResolveIssue, onDraftReset, draftingReset, onApproveResetDraft, onDiscardResetDraft }) {
   const [presentMode, setPresentMode] = useState(false);
   // Undo / redo for the layout (sections, their fixtures and products, planogram size and base). Every edit goes through
@@ -9077,6 +9084,28 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
     };
     window.addEventListener("mousemove", move); window.addEventListener("mouseup", up);
   };
+  // Safety net for product selection: if anything invisible ends up stacked on top of a facing (a drop band, a neighbouring
+  // section that spills over, an overlay), the press never reaches the facing and nothing happens. Look at everything under the
+  // pointer instead, and if a facing is in there below something that is not real UI, select that facing.
+  const pickFacingUnderPointer = (e) => {
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return; // read-only facings are not draggable, so they never match below
+    const stack = document.elementsFromPoint(e.clientX, e.clientY);
+    const isFacing = (el) => el.getAttribute && el.getAttribute("draggable") === "true" && el.closest("[data-placement-id]");
+    for (let i = 0; i < stack.length; i++) {
+      const el = stack[i];
+      if (el.closest && el.closest("button, input, select, textarea, a, label, [role='button'], [data-no-pick]")) return;
+      const w = isFacing(el);
+      if (!w) continue;
+      if (i === 0) return; // the facing itself got the press; its own handler selects it
+      const id = w.getAttribute("data-placement-id");
+      for (const sec of planogram.sections) {
+        const fx = (sec.fixtures || []).find((f) => (f.placements || []).some((pl) => pl.id === id));
+        if (fx) { lastProductPressAt = Date.now(); setSelectedPlacement({ sectionId: sec.id, fixtureInstId: fx.id, placementId: id }); setSelectedFixtureId(null); return; }
+      }
+      return;
+    }
+  };
+  const onCanvasMouseDownCapture = (e) => { pickFacingUnderPointer(e); startPan(e); };
   const recenterCanvas = () => {
     const el = canvasScrollRef.current;
     if (!el) return;
@@ -9925,7 +9954,7 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
           )
         )}
 
-        <div ref={canvasScrollRef} onMouseDownCapture={presentMode ? undefined : startPan} onContextMenu={presentMode ? undefined : (e) => e.preventDefault()}
+        <div ref={canvasScrollRef} onMouseDownCapture={presentMode ? undefined : onCanvasMouseDownCapture} onContextMenu={presentMode ? undefined : (e) => e.preventDefault()}
           className="flex-1 min-w-0 overflow-auto bg-slate-50 border border-slate-200 rounded-lg p-4 print-area" style={{ maxHeight: presentMode ? undefined : fitBox.h + 20, cursor: panning ? "grabbing" : undefined }}
          >
           {!presentMode && (
@@ -14666,6 +14695,7 @@ function AppContent({ session }) {
           <span className={`text-xs flex items-center gap-1.5 ${pendingSaveCount > 0 ? "text-amber-300" : "text-slate-500"}`}>
             {pendingSaveCount > 0 ? <><RefreshCw size={12} className="animate-spin" /> Saving…</> : <><Check size={12} /> All changes saved</>}
           </span>
+          <BuildStamp />
           <div className="ml-auto flex items-center gap-3 flex-wrap">
             <ModeSwitcher current="assortment" onSwitch={setAppMode} canAssort={isPlanner} />
             {session?.user?.email && (
@@ -14714,6 +14744,7 @@ function AppContent({ session }) {
             <><Check size={12} /> All changes saved</>
           )}
         </span>
+        <BuildStamp />
         {loadError && (
           <span className="text-xs text-amber-300 flex items-center gap-1"><AlertTriangle size={12} /> Couldn't load saved data — starting fresh</span>
         )}
