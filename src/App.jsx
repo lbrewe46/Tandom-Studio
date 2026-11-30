@@ -19,6 +19,9 @@ import { spaceFit, createFitCache } from "../supabase/functions/_shared/space-fi
 import { downloadPack } from "./lib/pack-pptx.js";
 import { PLAN_STATUSES, buildPack, contextRows, storeGroups, planStatusLabel, planItemFromProposal, planTotals, proposalsAvailableForPlan, planRows, planDateFlags, planLink, planIdFromHash, planVersionIds, eventLinkChanges, eventDrift, planSequence, planTimeline } from "./lib/plans.js";
 import { startUsageTracking } from "./lib/usage.js";
+import { LABOR_STANDARD_FIELDS, LABOR_POOLS, mergeLaborSettings, countResetChanges, estimateResetHours, blackoutRanges, buildResetJobs, scheduleResets, laborCalibration, scaleStandards } from "./lib/labor.js";
+import { buildStoreOrderList } from "./lib/orders.js";
+import { DEFAULT_COMPLIANCE_SETTINGS, mergeComplianceSettings, thresholdFor, expectedPositions, scoreSection, storeCompliance, fixList, syncFixTasks, complianceMatrix, sameMissReport, reviewQueue, aiAccuracy, COMPLIANCE_TASK_TYPE } from "../supabase/functions/_shared/compliance.js";
 import { coreProfile, coreForecasts, coreValueScale, buildContext, segmentTree, slowMovers, forecastFor, recommend, scopeOptions, DEFAULT_ASSUMPTIONS } from "../supabase/functions/_shared/assortment.js";
 
 /* ------------------------------------------------------------------ */
@@ -4129,6 +4132,47 @@ const HELP_SECTIONS = [
         "Each late store gets one **Reset Follow-up** reminder in its Task Management list. A store is never sent a second reminder while the first is open.",
         "A store that is overdue (or stuck) by the **Escalate after** number of days is escalated to the Category Manager and listed under Escalations, flagged as a repeat when it was escalated before in the last 90 days.",
         "When a store finishes, running the check again closes its reminder and escalation.",
+      ] },
+    ],
+  },
+  {
+    id: "orderList",
+    title: "Items to Order (Store Assistant)",
+    blocks: [
+      { type: "p", text: "At the top of **My Activities**, **Items to order** lists the new items a store needs for sets that are coming. It looks at Pending planograms assigned to the store and lists each item that is **not on the planogram it replaces** (every item, if there is no earlier version). Sets already completed or rejected by the store are left out." },
+      { type: "ul", items: [
+        "**Units** are what the planogram holds for the item (facings × high × deep, plus caps). **Cases** rounds that up to whole cases when the product has a case pack. Treat both as a starting point, not a forecast.",
+        "Tick **Ordered** once the item is on order. It is saved for that store and set.",
+        "**Download CSV** exports the list.",
+      ] },
+    ],
+  },
+  {
+    id: "photoCompliance",
+    title: "Photo Compliance",
+    blocks: [
+      { type: "p", text: "Stores upload one photo per planogram section in **Store Assistant → Photo Collection** (choose *Compliance Photo*, the planogram and the section). An AI compares the photo with the planogram and the result appears on the store's **Compliance** page and in the Space Planner's **Compliance** tab." },
+      { type: "ul", items: [
+        "**Photo tips:** straight on, the whole section from top shelf to bottom, in good light. Blurry, dark or partial photos are rejected so the store can retake them.",
+        "**Score:** a section's score is the weighted average of item in its place, facing count and no unplanned items (weights in **Settings → Photo Compliance**). Shelf tags are reported but weigh 0 until you change it. Empty slots from stock-outs are shown separately and are not misses.",
+        "**Pass or fail:** each category has a pass mark (default 90%, settable per category). Only the latest photo of each section of a Live planogram counts. Photos of sets that are not live yet are kept but not scored.",
+        "**Tasks:** each miss becomes a task in the store's Task Management with a due date. A new photo of the section closes the tasks it shows as fixed.",
+        "**Review:** positions the AI is unsure about, and results a store disagrees with, wait in the planner's review queue (and on the store's Compliance page for managers). A person's decision settles the position. The tab also shows how often reviewers agree with the AI.",
+        "**Same miss at many stores** flags planograms that may not be workable as drawn.",
+      ] },
+    ],
+  },
+  {
+    id: "resetSchedule",
+    title: "Reset Schedule",
+    blocks: [
+      { type: "p", text: "The **Reset Schedule** tab (Admins and Category Managers) estimates the hours each approved or pending planogram reset will take at every store it is assigned to, and suggests which weeks to do the work in so no store is overloaded. It is **advisory**: it does not create tasks or change any dates." },
+      { type: "ul", items: [
+        "**Hours** come from what changes against the version the planogram replaces: new items, removed items, items moved, facing, stack or cap changes, and fixtures added, removed or repositioned, each with a time standard. Open a planogram in the **By planogram** table to see the arithmetic. With no earlier version it is a full set.",
+        "**Weeks:** each reset must be finished between the Pending date (3 weeks before the Event Date) and the Event Date. Stores have a number of hours per week for resets, either **store associates** or an **outside reset crew** (pick who does each planogram, or set a default by category). Jobs with the least room are placed first, each in the lightest week, and a job too big for one week is split.",
+        "**Blackout weeks:** add events of type **Blackout** in the Event Planner (Manage event types adds the type). No reset is scheduled into a week they touch.",
+        "**Needs attention** lists resets that cannot fit before their event date and by how many hours, so you can move the date, add a crew or reduce the changes.",
+        "**Placeholders:** the time standards and weekly capacities in **Settings → Reset Labor** start as placeholders. When a store marks a reset complete it can enter the **hours spent**; **Estimate accuracy** compares those with the estimates and can scale the standards to match.",
       ] },
     ],
   },
@@ -8769,6 +8813,331 @@ function DosTargetsEditor({ planograms, dosTargets, onChange }) {
   );
 }
 
+/* ------------------------------------------------------------------ */
+/* Reset labor — settings and the advisory Reset Schedule tab. The      */
+/* arithmetic lives in src/lib/labor.js (tested by test-labor.mjs).     */
+/* ------------------------------------------------------------------ */
+
+const weekLabel = (iso) => new Date(iso + "T00:00:00Z").toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+const fmtHours = (h) => (Math.round(h * 10) / 10).toString();
+
+function LaborSettingsPanel({ settings, onChange, planograms, stores, eventTypes, onAddBlackoutType }) {
+  const categories = React.useMemo(() => [...new Set((planograms || []).map((p) => p.category).filter(Boolean))].sort(), [planograms]);
+  const set = (patch) => onChange({ ...settings, ...patch });
+  const setStandard = (id, v) => set({ standards: { ...settings.standards, [id]: v === "" ? "" : Math.max(0, Number(v)) } });
+  const setFactor = (cat, v) => { const next = { ...settings.categoryFactor }; if (v === "" || Number(v) <= 0) delete next[cat]; else next[cat] = Number(v); set({ categoryFactor: next }); };
+  const setPoolFor = (cat, v) => { const next = { ...settings.poolByCategory }; if (v === "") delete next[cat]; else next[cat] = v; set({ poolByCategory: next }); };
+  const setCap = (pool, group, key, v) => {
+    const cap = settings.capacity[pool];
+    if (group === "default") { set({ capacity: { ...settings.capacity, [pool]: { ...cap, default: v === "" ? "" : Math.max(0, Number(v)) } } }); return; }
+    const next = { ...cap[group] };
+    if (v === "" || v === null) delete next[key]; else next[key] = Math.max(0, Number(v));
+    set({ capacity: { ...settings.capacity, [pool]: { ...cap, [group]: next } } });
+  };
+  const [pickStore, setPickStore] = useState({ pool: "store", id: "" });
+  const hasBlackout = (eventTypes || []).some((t) => t.id === "blackout" || /blackout/i.test(t.label || ""));
+  return (
+    <div className="space-y-4">
+      {!settings.standardsReviewed && (
+        <div className="text-xs bg-amber-50 border border-amber-200 text-amber-800 rounded px-3 py-2 flex items-center gap-3 flex-wrap">
+          <AlertTriangle size={14} className="shrink-0" />
+          <span className="flex-1 min-w-[16rem]"><span className="font-semibold">These are placeholder time standards.</span> Nothing here knows how long a reset takes at your stores. Correct the numbers below (or let the actual hours stores report adjust them), then mark them reviewed.</span>
+          <button className={btnGhost} onClick={() => set({ standardsReviewed: true })}><Check size={13} /> Mark reviewed</button>
+        </div>
+      )}
+      <div>
+        <h4 className="text-xs font-semibold text-slate-700 mb-1.5">Time standards (minutes)</h4>
+        <div className="grid sm:grid-cols-2 gap-x-6 gap-y-1.5">
+          {LABOR_STANDARD_FIELDS.map((f) => (
+            <label key={f.id} className="flex items-center gap-2 text-xs text-slate-600">
+              <input type="number" min="0" step="0.5" className={inputCls + " w-20 py-1"} value={settings.standards[f.id] ?? ""} onChange={(e) => setStandard(f.id, e.target.value)} />
+              <span>{f.label}</span>
+            </label>
+          ))}
+        </div>
+      </div>
+      {categories.length > 0 && (
+        <div>
+          <h4 className="text-xs font-semibold text-slate-700 mb-1.5">By category</h4>
+          <p className="text-[11px] text-slate-400 mb-1.5">A multiplier for bulky or fiddly categories (1 = standard), and who does the resets by default. A planogram's own choice on the Reset Schedule tab beats the category's.</p>
+          <table className="text-xs">
+            <thead><tr className="text-left text-[11px] font-semibold uppercase tracking-wide text-slate-500 border-b border-slate-200"><th className="py-1 pr-4">Category</th><th className="py-1 pr-4">Time factor</th><th className="py-1">Done by</th></tr></thead>
+            <tbody>
+              {categories.map((c) => (
+                <tr key={c} className="border-b border-slate-100">
+                  <td className="py-1 pr-4 text-slate-700">{c}</td>
+                  <td className="py-1 pr-4"><input type="number" min="0" step="0.1" className={inputCls + " w-20 py-1"} placeholder="1" value={settings.categoryFactor[c] ?? ""} onChange={(e) => setFactor(c, e.target.value)} /></td>
+                  <td className="py-1">
+                    <select className={inputCls + " py-1 w-auto"} value={settings.poolByCategory[c] || ""} onChange={(e) => setPoolFor(c, e.target.value)}>
+                      <option value="">Default ({LABOR_POOLS.find((p) => p.id === settings.defaultPool)?.label})</option>
+                      {LABOR_POOLS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                    </select>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div>
+        <h4 className="text-xs font-semibold text-slate-700 mb-1.5">Weekly hours available for resets, per store</h4>
+        <label className="flex items-center gap-2 text-xs text-slate-600 mb-2">
+          Default labor pool
+          <select className={inputCls + " py-1 w-auto"} value={settings.defaultPool} onChange={(e) => set({ defaultPool: e.target.value })}>{LABOR_POOLS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}</select>
+        </label>
+        <div className="grid md:grid-cols-2 gap-4">
+          {LABOR_POOLS.map((pool) => (
+            <div key={pool.id} className="border border-slate-200 rounded-lg p-3">
+              <div className="text-xs font-semibold text-slate-700 mb-2">{pool.label}</div>
+              <label className="flex items-center gap-2 text-xs text-slate-600 mb-2"><input type="number" min="0" step="1" className={inputCls + " w-20 py-1"} value={settings.capacity[pool.id].default ?? ""} onChange={(e) => setCap(pool.id, "default", null, e.target.value)} /> hours per store per week (default)</label>
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-1">By store format</div>
+              <div className="space-y-1 mb-2">
+                {STORE_FORMATS.map((f) => (
+                  <label key={f} className="flex items-center gap-2 text-xs text-slate-600"><input type="number" min="0" step="1" className={inputCls + " w-20 py-1"} placeholder="default" value={settings.capacity[pool.id].byFormat[f] ?? ""} onChange={(e) => setCap(pool.id, "byFormat", f, e.target.value)} /> {f}</label>
+                ))}
+              </div>
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-1">Store overrides</div>
+              <div className="space-y-1">
+                {Object.keys(settings.capacity[pool.id].byStore).map((sid) => (
+                  <div key={sid} className="flex items-center gap-2 text-xs text-slate-600">
+                    <input type="number" min="0" step="1" className={inputCls + " w-20 py-1"} value={settings.capacity[pool.id].byStore[sid]} onChange={(e) => setCap(pool.id, "byStore", sid, e.target.value)} />
+                    <span className="flex-1 truncate">{(stores || []).find((s) => s.id === sid)?.name || sid}</span>
+                    <button className="text-slate-400 hover:text-red-600" title="Remove override" onClick={() => setCap(pool.id, "byStore", sid, null)}><X size={12} /></button>
+                  </div>
+                ))}
+                <div className="flex items-center gap-1.5">
+                  <select className={inputCls + " py-1 text-xs"} value={pickStore.pool === pool.id ? pickStore.id : ""} onChange={(e) => setPickStore({ pool: pool.id, id: e.target.value })}>
+                    <option value="">Add a store…</option>
+                    {(stores || []).filter((s) => settings.capacity[pool.id].byStore[s.id] === undefined).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                  </select>
+                  <button className={btnGhost} disabled={pickStore.pool !== pool.id || !pickStore.id} onClick={() => { setCap(pool.id, "byStore", pickStore.id, settings.capacity[pool.id].default || 0); setPickStore({ pool: pool.id, id: "" }); }}><Plus size={12} /></button>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div>
+        <h4 className="text-xs font-semibold text-slate-700 mb-1">Corporate blackout weeks</h4>
+        <p className="text-[11px] text-slate-500 mb-1.5">Resets are never scheduled into a week that touches an Event Planner event whose type is <span className="font-semibold">Blackout</span>.</p>
+        {hasBlackout
+          ? <p className="text-xs text-emerald-700 flex items-center gap-1"><Check size={12} /> A Blackout event type exists. Add events of that type in the Event Planner.</p>
+          : <button className={btnGhost} onClick={onAddBlackoutType}><Plus size={13} /> Add a Blackout event type</button>}
+      </div>
+    </div>
+  );
+}
+
+function ResetScheduleModule({ planograms, stores, settings, events, eventTypes, onUpdateSettings, onSetPlanogramPool, onGoSettings }) {
+  const [includeWip, setIncludeWip] = useState(false);
+  const [poolFilter, setPoolFilter] = useState("all");
+  const [openRow, setOpenRow] = useState(null);
+  const [openPlano, setOpenPlano] = useState(null);
+  const today = todayISO();
+
+  const plan = React.useMemo(() => {
+    const built = buildResetJobs({ planograms, stores, settings, today, statusOf: effectivePlanogramStatus, predecessorOf: (p) => getPredecessorPlanogram(p, planograms), includeWip, leadDays: PENDING_LEAD_DAYS });
+    const sched = scheduleResets({ jobs: built.jobs, stores, settings, blackouts: blackoutRanges(events, eventTypes), today });
+    return { ...built, ...sched };
+  }, [planograms, stores, settings, events, eventTypes, includeWip, today]);
+
+  const calib = React.useMemo(() => laborCalibration(planograms), [planograms]);
+  const rows = plan.rows.filter((r) => poolFilter === "all" || r.pool === poolFilter);
+  const poolLabel = (id) => LABOR_POOLS.find((p) => p.id === id)?.label || id;
+  const jobsByPlanogram = React.useMemo(() => {
+    const m = new Map();
+    plan.jobs.forEach((j) => { if (!m.has(j.planogramId)) m.set(j.planogramId, []); m.get(j.planogramId).push(j); });
+    return [...m.entries()].map(([id, list]) => ({ id, list, pg: planograms.find((p) => p.id === id), est: plan.estimates[id]?.estimate })).filter((x) => x.pg)
+      .sort((a, b) => (a.pg.eventDate || "").localeCompare(b.pg.eventDate || ""));
+  }, [plan, planograms]);
+  const totalHours = plan.jobs.reduce((t, j) => t + j.hours, 0);
+  const overRows = plan.rows.filter((r) => r.anyOver).length;
+  const cellCls = (c) => c.blocked ? "bg-slate-200 text-slate-400" : c.hours === 0 ? "text-slate-300" : c.over ? "bg-red-100 text-red-700 font-semibold" : c.capacity > 0 && c.hours / c.capacity >= 0.7 ? "bg-amber-100 text-amber-800" : "bg-emerald-50 text-emerald-700";
+  const ratio = calib.ratio;
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2"><CalendarDays size={18} className="text-amber-500" /> Reset Schedule</h2>
+        <p className="text-xs text-slate-500 mt-1 max-w-3xl">Estimates the hours each approved or pending planogram reset will take at each assigned store, from what changes against the version it replaces, and suggests which weeks to put the work in so no store is overloaded. <span className="font-semibold">This is advisory:</span> it does not create tasks or change any dates.</p>
+      </div>
+
+      {!settings.standardsReviewed && (
+        <div className="text-xs bg-amber-50 border border-amber-200 text-amber-800 rounded px-3 py-2 flex items-center gap-3 flex-wrap">
+          <AlertTriangle size={14} className="shrink-0" />
+          <span className="flex-1 min-w-[16rem]">The time standards and weekly capacities are still the <span className="font-semibold">placeholders</span>, so treat these hours as a rough guide until they have been reviewed.</span>
+          <button className={btnGhost} onClick={onGoSettings}>Review in Settings</button>
+        </div>
+      )}
+
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+        {[
+          ["Resets to schedule", plan.jobs.length, `${jobsByPlanogram.length} planogram${jobsByPlanogram.length === 1 ? "" : "s"}`],
+          ["Estimated hours", fmtHours(totalHours), "all stores"],
+          ["Stores over capacity", overRows, overRows ? "see the grid" : "none"],
+          ["Won't fit its window", plan.findings.filter((f) => f.type === "infeasible" || f.type === "blackout").length, "resets"],
+          ["Blackout weeks ahead", plan.blackoutWeeks.length, plan.blackoutWeeks.length ? plan.blackoutWeeks.map(weekLabel).join(", ") : "none in range"],
+        ].map(([label, value, sub]) => (
+          <div key={label} className="bg-white border border-slate-200 rounded-lg px-3 py-2.5">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">{label}</div>
+            <div className="text-xl font-bold text-slate-800">{value}</div>
+            <div className="text-[11px] text-slate-400 truncate">{sub}</div>
+          </div>
+        ))}
+      </div>
+
+      <div className="flex items-center gap-4 flex-wrap text-xs text-slate-600">
+        <label className="flex items-center gap-1.5"><input type="checkbox" checked={includeWip} onChange={(e) => setIncludeWip(e.target.checked)} /> Include Work-in-Progress drafts that have an event date</label>
+        <label className="flex items-center gap-1.5">Labor pool
+          <select className={inputCls + " py-1 w-auto text-xs"} value={poolFilter} onChange={(e) => setPoolFilter(e.target.value)}><option value="all">Both</option>{LABOR_POOLS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}</select>
+        </label>
+      </div>
+
+      {plan.findings.length > 0 && (
+        <div className="bg-white border border-red-200 rounded-lg p-3">
+          <h3 className="text-sm font-semibold text-red-700 mb-1.5 flex items-center gap-1.5"><AlertTriangle size={14} /> Needs attention</h3>
+          <ul className="space-y-1 text-xs text-slate-700">
+            {plan.findings.slice(0, 40).map((f, i) => (
+              <li key={i}>
+                <span className="font-semibold">{f.planogramName}</span> at {f.storeName} ({poolLabel(f.pool).toLowerCase()}):{" "}
+                {f.type === "overdue" ? `the event date has passed. ${fmtHours(f.needHours)}h is placed this week.`
+                  : f.type === "blackout" ? `every week before the event date is a blackout. It needs ${fmtHours(f.needHours)}h.`
+                  : `needs ${fmtHours(f.needHours)}h but the window has ${fmtHours(f.windowHours)}h, ${fmtHours(f.shortfall)}h short. Move the event date, add a support crew, or reduce the changes.`}
+              </li>
+            ))}
+            {plan.findings.length > 40 && <li className="text-slate-400">…and {plan.findings.length - 40} more</li>}
+          </ul>
+        </div>
+      )}
+
+      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-3 py-2 border-b border-slate-200 flex items-center justify-between flex-wrap gap-2">
+          <h3 className="text-sm font-semibold text-slate-800">Hours by store and week</h3>
+          <div className="text-[11px] text-slate-500 flex items-center gap-3">
+            <span><span className="inline-block w-2.5 h-2.5 rounded-sm bg-emerald-100 align-middle" /> under 70%</span>
+            <span><span className="inline-block w-2.5 h-2.5 rounded-sm bg-amber-100 align-middle" /> 70–100%</span>
+            <span><span className="inline-block w-2.5 h-2.5 rounded-sm bg-red-100 align-middle" /> over capacity</span>
+            <span><span className="inline-block w-2.5 h-2.5 rounded-sm bg-slate-200 align-middle" /> blackout</span>
+          </div>
+        </div>
+        {rows.length === 0 ? (
+          <p className="text-sm text-slate-500 italic p-4">Nothing to schedule. A planogram appears here once it is Approved or Pending, has an Event Date and assigned stores, and differs from the version it replaces.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="text-xs min-w-full">
+              <thead>
+                <tr className="text-left text-[11px] font-semibold uppercase tracking-wide text-slate-500 border-b border-slate-200">
+                  <th className="py-1.5 px-3 sticky left-0 bg-white">Store</th><th className="py-1.5 pr-3">Pool</th>
+                  {plan.weeks.map((w) => <th key={w} className="py-1.5 px-1.5 text-center whitespace-nowrap">{weekLabel(w)}</th>)}
+                  <th className="py-1.5 px-3 text-right">Total</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => {
+                  const key = r.storeId + "|" + r.pool;
+                  const open = openRow === key;
+                  const jobs = plan.jobs.filter((j) => j.storeId === r.storeId && j.pool === r.pool);
+                  return (
+                    <React.Fragment key={key}>
+                      <tr className="border-b border-slate-100 hover:bg-slate-50 cursor-pointer" onClick={() => setOpenRow(open ? null : key)}>
+                        <td className="py-1.5 px-3 font-medium text-slate-700 sticky left-0 bg-white whitespace-nowrap">{open ? <ChevronDown size={11} className="inline mr-1" /> : <ChevronRight size={11} className="inline mr-1" />}{r.storeName}</td>
+                        <td className="py-1.5 pr-3 text-slate-500 whitespace-nowrap">{poolLabel(r.pool)}</td>
+                        {r.cells.map((c) => (
+                          <td key={c.weekStart} className={`px-1.5 py-1.5 text-center whitespace-nowrap ${cellCls(c)}`} title={c.blocked ? "Blackout week" : c.capacity == null ? "" : `${fmtHours(c.hours)}h of ${fmtHours(c.capacity)}h available`}>
+                            {c.blocked ? "—" : c.hours === 0 ? "·" : `${fmtHours(c.hours)}/${fmtHours(c.capacity ?? 0)}`}
+                          </td>
+                        ))}
+                        <td className="py-1.5 px-3 text-right font-semibold text-slate-700">{fmtHours(r.totalHours)}h</td>
+                      </tr>
+                      {open && (
+                        <tr className="bg-slate-50 border-b border-slate-200">
+                          <td colSpan={plan.weeks.length + 3} className="px-6 py-2">
+                            <ul className="space-y-1 text-xs text-slate-600">
+                              {jobs.map((j) => (
+                                <li key={j.id}><span className="font-medium text-slate-700">{j.planogramName}</span> · {fmtHours(j.hours)}h · due {j.eventDate} → {j.assigned.map((a) => `${weekLabel(a.weekStart)}${j.assigned.length > 1 ? ` (${fmtHours(a.hours)}h)` : ""}`).join(", ")}{j.shortfall > 0 && <span className="text-red-600 font-semibold"> · {fmtHours(j.shortfall)}h over</span>}</li>
+                              ))}
+                            </ul>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {jobsByPlanogram.length > 0 && (
+        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-3 py-2 border-b border-slate-200"><h3 className="text-sm font-semibold text-slate-800">By planogram</h3><p className="text-[11px] text-slate-400">Hours are per store. Choose who does each reset; the choice overrides the category default.</p></div>
+          <table className="text-xs min-w-full">
+            <thead><tr className="text-left text-[11px] font-semibold uppercase tracking-wide text-slate-500 border-b border-slate-200"><th className="py-1.5 px-3">Planogram</th><th className="py-1.5 pr-3">Event</th><th className="py-1.5 pr-3 text-right">Hours / store</th><th className="py-1.5 pr-3 text-right">Stores</th><th className="py-1.5 pr-3 text-right">Total</th><th className="py-1.5 pr-3">Done by</th></tr></thead>
+            <tbody>
+              {jobsByPlanogram.map(({ id, list, pg, est }) => {
+                const open = openPlano === id;
+                return (
+                  <React.Fragment key={id}>
+                    <tr className="border-b border-slate-100">
+                      <td className="py-1.5 px-3 text-slate-700"><button className="text-left hover:underline" onClick={() => setOpenPlano(open ? null : id)}>{open ? <ChevronDown size={11} className="inline mr-1" /> : <ChevronRight size={11} className="inline mr-1" />}{pg.name}</button>{pg.category && <span className="text-slate-400"> · {pg.category}</span>}</td>
+                      <td className="py-1.5 pr-3 text-slate-500 whitespace-nowrap">{pg.eventDate}</td>
+                      <td className="py-1.5 pr-3 text-right">{fmtHours(est?.hours || 0)}</td>
+                      <td className="py-1.5 pr-3 text-right">{list.length}</td>
+                      <td className="py-1.5 pr-3 text-right font-semibold">{fmtHours(list.reduce((t, j) => t + j.hours, 0))}h</td>
+                      <td className="py-1.5 pr-3">
+                        <select className={inputCls + " py-0.5 text-xs w-auto"} value={pg.laborPool || ""} onChange={(e) => onSetPlanogramPool(pg.id, e.target.value)}>
+                          <option value="">{poolLabel(list[0].pool)} (default)</option>
+                          {LABOR_POOLS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                        </select>
+                      </td>
+                    </tr>
+                    {open && est && (
+                      <tr className="bg-slate-50 border-b border-slate-200">
+                        <td colSpan={6} className="px-6 py-2">
+                          <div className="text-[11px] text-slate-500 mb-1">{est.basis === "full set" ? "No earlier version to compare with, so this is a full set: every item and fixture is new." : "Changes against the version this one replaces."}</div>
+                          <table className="text-xs"><tbody>
+                            {est.lines.map((l) => <tr key={l.label}><td className="pr-4 text-slate-600">{l.label}</td><td className="pr-3 text-right">{l.count}</td><td className="pr-3 text-right text-slate-400">× {l.minEach} min</td><td className="text-right">{fmtHours(l.minutes)} min</td></tr>)}
+                            {est.factor !== 1 && <tr><td className="pr-4 text-slate-600" colSpan={3}>Category factor</td><td className="text-right">× {est.factor}</td></tr>}
+                            <tr className="border-t border-slate-200 font-semibold"><td className="pr-4 pt-1" colSpan={3}>Per store</td><td className="text-right pt-1">{fmtHours(est.hours)} h</td></tr>
+                          </tbody></table>
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {plan.skipped.length > 0 && (
+        <details className="text-xs text-slate-500">
+          <summary className="cursor-pointer font-medium text-slate-600">{plan.skipped.length} planogram{plan.skipped.length === 1 ? "" : "s"} left out</summary>
+          <ul className="mt-1 space-y-0.5 pl-4 list-disc">{plan.skipped.map((s, i) => <li key={i}>{s.name}: {s.reason}</li>)}</ul>
+        </details>
+      )}
+
+      <div className="bg-white border border-slate-200 rounded-lg p-3">
+        <h3 className="text-sm font-semibold text-slate-800 mb-1">Estimate accuracy</h3>
+        {calib.stores === 0 ? (
+          <p className="text-xs text-slate-500">When a store marks a reset complete it can enter the hours it took. Once a few are in, this compares them with the estimates and suggests how to correct the time standards.</p>
+        ) : (
+          <>
+            <p className="text-xs text-slate-600">Across {calib.stores} completed store reset{calib.stores === 1 ? "" : "s"}, actual hours ran <span className="font-semibold">{(ratio * 100).toFixed(0)}%</span> of the estimate{Math.abs(ratio - 1) > 0.1 ? (ratio > 1 ? " (estimates run low)" : " (estimates run high)") : " (close)"}.</p>
+            {Math.abs(ratio - 1) > 0.1 && calib.stores >= 3 && (
+              <button className={btnGhost + " mt-2"} onClick={() => onUpdateSettings({ ...settings, standards: scaleStandards(settings.standards, ratio), standardsReviewed: true })}>Scale every time standard by {ratio.toFixed(2)}</button>
+            )}
+            <table className="text-xs mt-2"><thead><tr className="text-left text-[11px] font-semibold uppercase tracking-wide text-slate-500 border-b border-slate-200"><th className="py-1 pr-4">Planogram</th><th className="py-1 pr-4 text-right">Stores</th><th className="py-1 pr-4 text-right">Estimated</th><th className="py-1 pr-4 text-right">Actual</th><th className="py-1 text-right">Actual / estimate</th></tr></thead>
+              <tbody>{calib.rows.slice(0, 12).map((r) => <tr key={r.planogramId} className="border-b border-slate-100"><td className="py-1 pr-4 text-slate-700">{r.name}</td><td className="py-1 pr-4 text-right">{r.stores}</td><td className="py-1 pr-4 text-right">{fmtHours(r.estimated)}h</td><td className="py-1 pr-4 text-right">{fmtHours(r.actual)}h</td><td className="py-1 text-right">{(r.ratio * 100).toFixed(0)}%</td></tr>)}</tbody></table>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // Names for agent actors in the Activity log (agents aren't users, so they have no profile row).
 const AGENT_DISPLAY_NAMES = { "reset-drafting-agent": "Reset Drafting Agent", "assortment-agent": "Assortment Agent", "reset-impact-agent": "Reset Impact Agent", "execution-followup-agent": "Execution Follow-up Agent" };
 
@@ -10285,9 +10654,27 @@ const APP_MODES = [
   { id: "planner", label: "Space Planner", icon: Layers },
   { id: "storeAssistant", label: "Store Assistant", icon: Store },
 ];
-function ModeSwitcher({ current, onSwitch, canAssort }) {
+function ModeSwitcher({ current, onSwitch, canAssort, vertical, nav }) {
+  if (nav) {
+    // listed like the other items in a left-hand nav bar, one per row
+    return (
+      <div className="border-t border-slate-800 mt-2 pt-2">
+        {APP_MODES.filter((m) => !m.plannerOnly || canAssort).map((m) => {
+          const Icon = m.icon;
+          const on = m.id === current;
+          return (
+            <button key={m.id} onClick={() => { if (!on) onSwitch(m.id); }} aria-current={on ? "page" : undefined}
+              className={`w-full flex items-center gap-2.5 px-4 py-2.5 text-sm font-medium text-left ${on ? "bg-slate-800 text-amber-400 border-r-2 border-amber-500" : "text-slate-300 hover:bg-slate-800/60"}`}>
+              <Icon size={16} /> {m.label}
+            </button>
+          );
+        })}
+      </div>
+    );
+  }
+  // vertical: used inside a narrow sidebar, where four pills in a row overflow it and the page content paints over (and blocks) the ones that spill out
   return (
-    <div className="flex items-center gap-1.5">
+    <div className={vertical ? "flex flex-col items-stretch gap-1.5" : "flex items-center gap-1.5"}>
       {APP_MODES.filter((m) => !m.plannerOnly || canAssort).map((m) => {
         const Icon = m.icon;
         const on = m.id === current;
@@ -10296,7 +10683,7 @@ function ModeSwitcher({ current, onSwitch, canAssort }) {
             key={m.id}
             onClick={() => { if (!on) onSwitch(m.id); }}
             aria-current={on ? "page" : undefined}
-            className={`text-xs flex items-center gap-1.5 rounded-full px-3 py-1.5 border ${on ? "bg-amber-500 border-amber-500 text-slate-900 font-semibold" : "bg-slate-800 hover:bg-slate-700 border-slate-700 text-white"}`}
+            className={`text-xs flex items-center gap-1.5 rounded-full px-3 py-1.5 border ${vertical ? "w-full" : ""} ${on ? "bg-amber-500 border-amber-500 text-slate-900 font-semibold" : "bg-slate-800 hover:bg-slate-700 border-slate-700 text-white"}`}
           >
             <Icon size={13} /> {m.label}
           </button>
@@ -10498,13 +10885,65 @@ function MyStoreView({ store, planograms }) {
   );
 }
 
-function MyActivitiesView({ store, planograms, products, fixtures, onSetExecutionStatus, onCompleteExecution, onMarkReviewed, onToggleItemCheck, onAddIssue, onTaskSynced }) {
+/* Items the store needs to order for sets that are coming (Pending). Built by src/lib/orders.js. */
+function StoreOrderList({ schema, store, planograms, products, onToggleOrdered }) {
+  const [open, setOpen] = useState(true);
+  const list = React.useMemo(() => buildStoreOrderList({ storeId: store.id, planograms, products, statusOf: effectivePlanogramStatus, predecessorOf: (p) => getPredecessorPlanogram(p, planograms), today: todayISO() }), [store.id, planograms, products]);
+  if (list.totalLines === 0) return null;
+  const upcOf = (prod) => (prod && (getAttrByLabel(prod, schema, ["upc"]) || prod.upc || prod.sku)) || "";
+  const exportCsv = () => {
+    const q = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const rows = [["Planogram", "Event date", "Item", "UPC", "Units", "Case pack", "Cases", "Ordered"]];
+    list.sets.forEach((s) => s.lines.forEach((l) => rows.push([s.planogramName, s.eventDate, l.name, upcOf(l.product), l.units, l.casePack || "", l.cases ?? "", l.ordered ? "Yes" : "No"])));
+    const blob = new Blob([rows.map((r) => r.map(q).join(",")).join("\n")], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `order-list-${store.name.replace(/\W+/g, "-")}.csv`; a.click(); URL.revokeObjectURL(a.href);
+  };
+  return (
+    <div className="bg-white border border-slate-200 rounded-lg mb-4">
+      <div className="px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+        <button className="text-left flex items-center gap-1.5" onClick={() => setOpen(!open)}>
+          {open ? <ChevronDown size={14} className="text-slate-400" /> : <ChevronRight size={14} className="text-slate-400" />}
+          <span className="font-semibold text-slate-800">Items to order</span>
+          <span className="text-xs text-slate-400">{list.outstanding} of {list.totalLines} still to order · new items on upcoming sets</span>
+        </button>
+        {open && <button className={btnGhost} onClick={exportCsv}>Download CSV</button>}
+      </div>
+      {open && (
+        <div className="px-4 pb-3 space-y-4">
+          <p className="text-[11px] text-slate-400">Items on a coming set that are not on the set it replaces. Units are what the planogram holds, so treat them as a starting point for the order.</p>
+          {list.sets.map((s) => (
+            <div key={s.planogramId}>
+              <div className="text-xs font-semibold text-slate-700 mb-1">{s.planogramName}{s.eventDate && <span className="font-normal text-slate-400"> · set {s.eventDate}</span>}{s.firstSet && <span className="font-normal text-slate-400"> · new set, every item is new</span>}</div>
+              <table className="text-xs w-full">
+                <thead><tr className="text-left text-[11px] font-semibold uppercase tracking-wide text-slate-500 border-b border-slate-200"><th className="py-1 w-20">Ordered</th><th className="py-1">Item</th><th className="py-1">UPC</th><th className="py-1 text-right">Units</th><th className="py-1 text-right">Cases</th></tr></thead>
+                <tbody>
+                  {s.lines.map((l) => (
+                    <tr key={l.productId} className={"border-b border-slate-100 " + (l.ordered ? "text-slate-400" : "text-slate-700")}>
+                      <td className="py-1"><input type="checkbox" checked={l.ordered} onChange={() => onToggleOrdered(s.planogramId, store.id, l.productId)} /></td>
+                      <td className={"py-1 " + (l.ordered ? "line-through" : "")}>{l.name}</td>
+                      <td className="py-1 font-mono">{upcOf(l.product)}</td>
+                      <td className="py-1 text-right">{l.units}</td>
+                      <td className="py-1 text-right">{l.cases === null ? "—" : `${l.cases} (${l.casePack}/case)`}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MyActivitiesView({ productSchema, onToggleOrdered, store, planograms, products, fixtures, onSetExecutionStatus, onCompleteExecution, onMarkReviewed, onToggleItemCheck, onAddIssue, onTaskSynced }) {
   const [reportingFor, setReportingFor] = useState(null); // planogram id currently showing the feedback form
   const [issueType, setIssueType] = useState(ISSUE_TYPES[0].id);
   const [issueText, setIssueText] = useState("");
   const [rejectingFor, setRejectingFor] = useState(null); // planogram id currently showing the reject-explanation form
   const [rejectReason, setRejectReason] = useState("");
   const [viewingGuideFor, setViewingGuideFor] = useState(null); // planogram currently showing the execution guide
+  const [hoursSpent, setHoursSpent] = useState({}); // planogram id -> hours typed beside Mark Complete (optional)
 
   const activities = planograms
     .filter((p) => (p.storeIds || []).includes(store.id))
@@ -10552,6 +10991,7 @@ function MyActivitiesView({ store, planograms, products, fixtures, onSetExecutio
     <div>
       <h2 className="text-lg font-bold text-slate-800 mb-1">My Activities</h2>
       <p className="text-sm text-slate-500 mb-4">Planograms assigned to {store.name} that need to be executed.</p>
+      <StoreOrderList schema={productSchema} store={store} planograms={planograms} products={products} onToggleOrdered={onToggleOrdered} />
       {activities.length === 0 ? (
         <div className="text-sm text-slate-400 italic border border-dashed border-slate-300 rounded-lg p-8 text-center">
           Nothing needs execution right now — you're all caught up.
@@ -10590,7 +11030,8 @@ function MyActivitiesView({ store, planograms, products, fixtures, onSetExecutio
                   <button className={btnGhost} onClick={() => openInstructions(p)}><Layers size={13} /> View Planogram</button>
                   {!isFinal && (
                     <>
-                      <button className={btnPrimary} onClick={() => onCompleteExecution(p.id, store.id)}><Check size={13} /> Mark Complete</button>
+                      <input type="number" min="0" step="0.25" className={inputCls + " w-28 py-1 text-xs"} placeholder="Hours spent" title="Optional: how many hours the reset took, so planners can check their labor estimates" value={hoursSpent[p.id] ?? ""} onChange={(e) => setHoursSpent((h) => ({ ...h, [p.id]: e.target.value }))} />
+                      <button className={btnPrimary} onClick={() => onCompleteExecution(p.id, store.id, hoursSpent[p.id])}><Check size={13} /> Mark Complete</button>
                       <button className={btnGhost} onClick={() => onSetExecutionStatus(p.id, store.id, "partially_completed")}>Mark Partially Completed</button>
                       <button className="text-xs text-red-600 font-medium hover:underline" onClick={() => setRejectingFor(rejectingFor === p.id ? null : p.id)}>Reject</button>
                     </>
@@ -10709,6 +11150,7 @@ const DEFAULT_TASK_TYPES = [
   { id: "restocking", label: "Restocking" },
   { id: "damaged_goods", label: "Damaged Good Processing" },
   { id: "reset_followup", label: "Reset Follow-up" },
+  { id: "compliance_fix", label: "Photo Compliance Fix" },
   { id: "other", label: "Other" },
 ];
 
@@ -10827,7 +11269,7 @@ function TaskManagementView({ store, taskTypes, onAddTask, onUpdateTask, onDelet
           <div className="grid grid-cols-2 gap-3">
             <Field label="Task Type">
               <select className={inputCls} value={taskType} onChange={(e) => setTaskType(e.target.value)}>
-                {taskType && !taskTypes.some((t) => t.id === taskType) && <option value={taskType}>{taskType === "reset_followup" ? "Reset Follow-up" : taskType}</option>}
+                {taskType && !taskTypes.some((t) => t.id === taskType) && <option value={taskType}>{taskType === "reset_followup" ? "Reset Follow-up" : taskType === "compliance_fix" ? "Photo Compliance Fix" : taskType}</option>}
                 {taskTypes.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
               </select>
             </Field>
@@ -10878,7 +11320,7 @@ function TaskManagementView({ store, taskTypes, onAddTask, onUpdateTask, onDelet
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-[10px] font-semibold uppercase tracking-wide rounded-full px-2 py-0.5 bg-slate-100 text-slate-600 border border-slate-200">
-                    {taskTypes.find((t) => t.id === task.type)?.label || (task.type === "reset_followup" ? "Reset Follow-up" : task.type)}
+                    {taskTypes.find((t) => t.id === task.type)?.label || (task.type === "reset_followup" ? "Reset Follow-up" : task.type === "compliance_fix" ? "Photo Compliance Fix" : task.type)}
                   </span>
                   {task.dueDate && <span className="text-[10px] text-slate-400 flex items-center gap-1"><CalendarDays size={10} /> Due {task.dueDate}</span>}
                 </div>
@@ -11032,13 +11474,21 @@ function PhotoGrid({ photos, categories, showDelete, onDeletePhoto }) {
 // browsed (grid or list) — a separate "gallery" tab would just show the same history twice, so
 // this one tab covers both uploading and reviewing. Photos are stored on the store entity, not
 // a new backend kind.
-function PhotoCollectionView({ store, planograms, onAddPhoto, onDeletePhoto }) {
+function PhotoCollectionView({ store, planograms, complianceSettings, onSubmitCompliancePhoto, onAddPhoto, onDeletePhoto }) {
   const [showUpload, setShowUpload] = useState(false);
   const [pendingFile, setPendingFile] = useState(null); // { name, dataUrl }
   const [category, setCategory] = useState("");
   const [purpose, setPurpose] = useState("compliance");
   const [executionDate, setExecutionDate] = useState(() => todayISO());
+  const [planogramId, setPlanogramId] = useState("");
+  const [sectionIndex, setSectionIndex] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [uploadMsg, setUploadMsg] = useState(null); // { ok, text }
   const fileInputRef = useRef(null);
+  // the sets this store can photograph for a compliance check: live ones, and ones coming (pending)
+  const checkable = planograms.filter((p) => (p.storeIds || []).includes(store.id) && p.category === category && ["live", "pending"].includes(effectivePlanogramStatus(p)))
+    .sort((a, b) => (effectivePlanogramStatus(a) === "live" ? 0 : 1) - (effectivePlanogramStatus(b) === "live" ? 0 : 1));
+  const chosenPlanogram = checkable.find((p) => p.id === planogramId);
 
   const categories = Array.from(new Set(
     planograms.filter((p) => (p.storeIds || []).includes(store.id)).map((p) => p.category).filter(Boolean)
@@ -11059,20 +11509,21 @@ function PhotoCollectionView({ store, planograms, onAddPhoto, onDeletePhoto }) {
     setCategory("");
     setPurpose("compliance");
     setExecutionDate(todayISO());
+    setPlanogramId("");
+    setSectionIndex("");
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
-  const submitUpload = () => {
+  const submitUpload = async () => {
     if (!pendingFile || !category) return;
-    onAddPhoto(store.id, {
-      id: uid("photo"),
-      category,
-      purpose,
-      executionDate,
-      imageData: pendingFile.dataUrl,
-      fileName: pendingFile.name,
-      uploadedAt: new Date().toISOString(),
-    });
+    const scoring = purpose === "compliance" && chosenPlanogram && sectionIndex !== "" && onSubmitCompliancePhoto;
+    const photo = { id: uid("photo"), category, purpose, executionDate, imageData: pendingFile.dataUrl, fileName: pendingFile.name, uploadedAt: new Date().toISOString() };
+    if (!scoring) { onAddPhoto(store.id, photo); cancelUpload(); return; }
+    setUploading(true); setUploadMsg(null);
+    photo.imageData = await downscaleImage(photo.imageData);
+    const r = await onSubmitCompliancePhoto(store.id, photo, chosenPlanogram.id, Number(sectionIndex));
+    setUploading(false);
+    setUploadMsg(r.ok ? { ok: true, text: r.usable ? "Photo checked. See the Compliance page for the result." : `The photo couldn't be used: ${r.reason || "it wasn't clear enough"}. Take a new photo of the whole section.` } : { ok: false, text: r.saved ? `The photo was saved but couldn't be checked: ${r.error}` : r.error });
     cancelUpload();
   };
 
@@ -11114,12 +11565,32 @@ function PhotoCollectionView({ store, planograms, onAddPhoto, onDeletePhoto }) {
               <input type="date" className={inputCls} value={executionDate} onChange={(e) => setExecutionDate(e.target.value)} />
             </div>
           </div>
+          {purpose === "compliance" && category && (
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className={labelCls}>Planogram (to check this photo against)</label>
+                <select className={inputCls} value={planogramId} onChange={(e) => { setPlanogramId(e.target.value); setSectionIndex(""); }}>
+                  <option value="">Don't check, just save</option>
+                  {checkable.map((p) => <option key={p.id} value={p.id}>{p.name}{effectivePlanogramStatus(p) === "pending" ? " (coming)" : ""}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className={labelCls}>Section in the photo</label>
+                <select className={inputCls} value={sectionIndex} disabled={!chosenPlanogram} onChange={(e) => setSectionIndex(e.target.value)}>
+                  <option value="">Choose a section…</option>
+                  {(chosenPlanogram?.sections || []).map((_, i) => <option key={i} value={i}>Section {i + 1}</option>)}
+                </select>
+              </div>
+              <p className="col-span-2 text-[11px] text-slate-400">One photo per section, straight on, showing the whole section from top shelf to bottom. Checked photos are compared with the planogram by AI.</p>
+            </div>
+          )}
           <div className="flex justify-end gap-2">
-            <button className={btnGhost} onClick={cancelUpload}>Cancel</button>
-            <button className={btnPrimary} disabled={!pendingFile || !category} onClick={submitUpload}>Upload</button>
+            <button className={btnGhost} onClick={cancelUpload} disabled={uploading}>Cancel</button>
+            <button className={btnPrimary} disabled={!pendingFile || !category || uploading || (purpose === "compliance" && !!planogramId && sectionIndex === "")} onClick={submitUpload}>{uploading ? "Checking…" : planogramId && sectionIndex !== "" ? "Upload and check" : "Upload"}</button>
           </div>
         </div>
       )}
+      {uploadMsg && <div className={`text-xs rounded px-3 py-2 mb-3 border ${uploadMsg.ok ? "bg-emerald-50 border-emerald-200 text-emerald-800" : "bg-red-50 border-red-200 text-red-700"}`}>{uploadMsg.text}</div>}
 
       <PhotoGrid photos={photos} categories={categories} showDelete onDeletePhoto={(photoId) => onDeletePhoto(store.id, photoId)} />
     </div>
@@ -11274,16 +11745,305 @@ function AskTandomLauncher({ onTaskSynced, planogram, storeId, storeName }) {
   );
 }
 
+/* ------------------------------------------------------------------ */
+/* Photo compliance. Scoring lives in supabase/functions/_shared/      */
+/* compliance.js; the AI comparison runs in the compliance-check        */
+/* Edge Function. These screens only show and act on the results.       */
+/* ------------------------------------------------------------------ */
+
+// Shrinks a photo before it is saved and sent for checking (phones take 4000px+ images)
+function downscaleImage(dataUrl, maxPx = 1600, quality = 0.85) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, maxPx / Math.max(img.width, img.height));
+      if (scale === 1 && dataUrl.startsWith("data:image/jpeg")) { resolve(dataUrl); return; }
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      resolve(c.toDataURL("image/jpeg", quality));
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+const scoreTone = (pass) => (pass === null ? "text-slate-500 bg-slate-100" : pass ? "text-emerald-700 bg-emerald-50" : "text-red-700 bg-red-50");
+function ScorePill({ score, pass, threshold }) {
+  return (
+    <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-semibold ${scoreTone(pass)}`} title={threshold ? `Pass mark ${threshold}%` : undefined}>
+      {score === null ? "No score" : `${score}%`}{pass !== null && <span className="font-normal">{pass ? "Pass" : "Below " + threshold + "%"}</span>}
+    </span>
+  );
+}
+
+const POSITION_STATUS = {
+  ok: { label: "Correct", cls: "text-emerald-700" }, fail: { label: "Needs fixing", cls: "text-red-700" }, stockout: { label: "Out of stock", cls: "text-amber-700" },
+  review: { label: "Waiting for review", cls: "text-slate-500" }, unverified: { label: "Waiting for review", cls: "text-slate-500" },
+};
+
+// One section: the photo beside what was found at each position. Reviewers (canReview) settle doubtful positions; stores can dispute.
+function SectionCheckDetail({ photo, scored, planogram, storeId, canReview, onReview, onDispute, onRecheck }) {
+  const [disputing, setDisputing] = useState(null);
+  const [note, setNote] = useState("");
+  const c = photo.compliance;
+  return (
+    <div className="flex flex-wrap md:flex-nowrap gap-4 mt-2">
+      <div className="w-56 shrink-0">
+        <img src={photo.imageData} alt="Section photo" className="w-full max-h-80 object-contain bg-slate-50 rounded border border-slate-200" />
+        <div className="text-[11px] text-slate-400 mt-1">Photo of {photo.executionDate || (photo.uploadedAt || "").slice(0, 10)}</div>
+        {onRecheck && <button className="text-[11px] text-slate-500 hover:underline mt-1" onClick={() => onRecheck(storeId, photo)}>Check this photo again</button>}
+      </div>
+      <div className="flex-1 min-w-0">
+        {!scored.usable ? (
+          <p className="text-sm text-red-700">{scored.reason || "This photo couldn't be used."} Take a new photo of the whole section.</p>
+        ) : (
+          <table className="text-xs w-full">
+            <thead><tr className="text-left text-[11px] font-semibold uppercase tracking-wide text-slate-500 border-b border-slate-200"><th className="py-1 pr-2">Where</th><th className="py-1 pr-2">Item</th><th className="py-1 pr-2">Result</th><th className="py-1">Tag</th></tr></thead>
+            <tbody>
+              {scored.positions.map((p) => {
+                const st = POSITION_STATUS[p.status] || POSITION_STATUS.review;
+                const needsDecision = canReview && (p.status === "review" || p.status === "unverified" || p.disputed) && !p.reviewed;
+                return (
+                  <React.Fragment key={p.ref}>
+                    <tr className="border-b border-slate-100 align-top">
+                      <td className="py-1 pr-2 whitespace-nowrap text-slate-500">Shelf {p.shelf}, #{p.position}</td>
+                      <td className="py-1 pr-2 text-slate-700">{p.name}<span className="text-slate-400"> · {p.facings} facing{p.facings === 1 ? "" : "s"}</span></td>
+                      <td className={`py-1 pr-2 ${st.cls}`}>
+                        {p.reviewed ? (c.reviews[p.ref].decision === "ok" ? "Correct (reviewed)" : "Needs fixing (reviewed)") : p.disputed ? "Disputed, waiting for review" : st.label}
+                        {p.failures.filter((k) => k !== "tag").length > 0 && <div className="text-slate-500">{p.failures.filter((k) => k !== "tag").map((k) => (k === "placement" ? (p.finding?.present ? "Wrong place" : "Missing") : `Facings: found ${p.finding?.facingsFound ?? "?"}`)).join(", ")}</div>}
+                        {p.note && <div className="text-slate-400">{p.note}</div>}
+                      </td>
+                      <td className="py-1 text-slate-500">{p.finding ? { present: "Present", missing: "Missing", not_visible: "Can't see" }[p.finding.tag] : ""}</td>
+                    </tr>
+                    {needsDecision && (
+                      <tr className="bg-amber-50"><td colSpan={4} className="px-2 py-1.5">
+                        <span className="text-slate-600 mr-2">{p.disputed ? `Store says: "${c.disputes[p.ref].note}"` : "The AI wasn't sure."}</span>
+                        <button className={btnGhost + " mr-1"} onClick={() => onReview(storeId, photo.id, p.ref, "ok")}>Correct</button>
+                        <button className={btnGhost} onClick={() => onReview(storeId, photo.id, p.ref, "fail")}>Needs fixing</button>
+                      </td></tr>
+                    )}
+                    {!canReview && !p.disputed && !p.reviewed && p.status === "fail" && (
+                      <tr><td colSpan={4} className="pb-1.5">
+                        {disputing === p.ref ? (
+                          <div className="flex items-center gap-1.5"><input className={inputCls + " py-1 text-xs"} placeholder="Why is this wrong? (e.g. it is on the shelf, behind the others)" value={note} onChange={(e) => setNote(e.target.value)} />
+                            <button className={btnPrimary} disabled={!note.trim()} onClick={() => { onDispute(storeId, photo.id, p.ref, note.trim()); setDisputing(null); setNote(""); }}>Send</button>
+                            <button className={btnGhost} onClick={() => { setDisputing(null); setNote(""); }}>Cancel</button></div>
+                        ) : <button className="text-[11px] text-slate-400 hover:underline" onClick={() => setDisputing(p.ref)}>Disagree with this result?</button>}
+                      </td></tr>
+                    )}
+                  </React.Fragment>
+                );
+              })}
+              {(scored.extraList || []).map((x, i) => (
+                <tr key={"x" + i} className="border-b border-slate-100"><td className="py-1 pr-2 text-slate-500">Extra</td><td className="py-1 pr-2 text-slate-700" colSpan={3}>{x.description} <span className="text-red-700">(not on the planogram)</span></td></tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// One store's compliance: score, categories, sections with photos, and what to fix first. Used in Store Assistant and, for a
+// chosen store, in the planner's Compliance tab.
+function StoreComplianceBody({ store, planograms, products, productSchema, settings, canReview, onReview, onDispute, onRecheck }) {
+  const [openKey, setOpenKey] = useState(null);
+  const upcOf = (prod) => getAttrByLabel(prod, productSchema, ["upc"]);
+  const comp = React.useMemo(() => storeCompliance({ store, planograms, products, settings, statusOf: effectivePlanogramStatus, upcOf }), [store, planograms, products, settings, productSchema]);
+  const fixes = React.useMemo(() => fixList(comp, settings), [comp, settings]);
+  const openTasks = (store.tasks || []).filter((t) => t.type === COMPLIANCE_TASK_TYPE && t.status === "open").length;
+  const failedChecks = (store.photos || []).filter((p) => p.compliance?.status === "failed");
+  if (comp.categories.length === 0) return <p className="text-sm text-slate-500 italic border border-dashed border-slate-300 rounded-lg p-6 text-center">No live planograms are assigned to this store yet.</p>;
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <div className="bg-white border border-slate-200 rounded-lg px-3 py-2.5 col-span-2 md:col-span-1">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Compliance score</div>
+          <div className="text-3xl font-bold text-slate-800">{comp.score === null ? "—" : comp.score + "%"}</div>
+          <ScorePill score={comp.score} pass={comp.pass} threshold={thresholdFor(null, settings)} />
+        </div>
+        {[["Sections photographed", `${comp.coverage.done} of ${comp.coverage.total}`], ["Fixes to make", fixes.length + (openTasks ? ` · ${openTasks} task${openTasks === 1 ? "" : "s"} open` : "")], ["Out of stock", comp.categories.reduce((t, c) => t + c.outOfStock, 0)]].map(([l, v]) => (
+          <div key={l} className="bg-white border border-slate-200 rounded-lg px-3 py-2.5"><div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">{l}</div><div className="text-lg font-bold text-slate-800">{v}</div></div>
+        ))}
+      </div>
+      {failedChecks.length > 0 && (
+        <div className="text-xs bg-red-50 border border-red-200 text-red-700 rounded px-3 py-2">
+          {failedChecks.length} photo{failedChecks.length === 1 ? "" : "s"} couldn't be checked ({failedChecks[0].compliance.error || "unknown error"}). {onRecheck && <button className="underline" onClick={() => failedChecks.forEach((p) => onRecheck(store.id, p))}>Try again</button>}
+        </div>
+      )}
+      {fixes.length > 0 && (
+        <div className="bg-white border border-slate-200 rounded-lg p-3">
+          <h3 className="text-sm font-semibold text-slate-800 mb-1.5">Fix these first</h3>
+          <ul className="space-y-0.5 text-xs text-slate-700">{fixes.slice(0, 10).map((f, i) => <li key={i}><span className="text-slate-400">{f.planogramName}, section {f.sectionIndex + 1} · </span>{f.text}</li>)}</ul>
+          {fixes.length > 10 && <p className="text-[11px] text-slate-400 mt-1">…and {fixes.length - 10} more</p>}
+        </div>
+      )}
+      {comp.categories.map((cat) => (
+        <div key={cat.planogramId} className="bg-white border border-slate-200 rounded-lg">
+          <div className="px-4 py-2.5 flex items-center justify-between gap-2 flex-wrap border-b border-slate-100">
+            <div><span className="font-semibold text-slate-800">{cat.category}</span><span className="text-xs text-slate-400"> · {cat.planogramName}</span></div>
+            <div className="flex items-center gap-2 text-xs text-slate-500"><span>{cat.coverage.done} of {cat.coverage.total} sections</span><ScorePill score={cat.score} pass={cat.pass} threshold={cat.threshold} /></div>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {cat.sections.map((s) => {
+              const key = cat.planogramId + ":" + s.index, open = openKey === key;
+              return (
+                <div key={key} className="px-4 py-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <button className="text-left text-sm text-slate-700 flex items-center gap-1.5" disabled={!s.photo} onClick={() => setOpenKey(open ? null : key)}>
+                      {s.photo ? (open ? <ChevronDown size={12} /> : <ChevronRight size={12} />) : <span className="w-3" />}Section {s.index + 1}
+                    </button>
+                    {!s.photo ? <span className="text-xs text-slate-400">No photo yet. Upload one in Photo Collection.</span>
+                      : !s.scored.usable ? <span className="text-xs text-red-700">Photo not usable: {s.scored.reason}</span>
+                      : <span className="flex items-center gap-2 text-xs text-slate-500">{s.scored.needsReview > 0 && <span>{s.scored.needsReview} waiting for review</span>}<ScorePill score={s.scored.score} pass={s.scored.score === null ? null : s.scored.score >= cat.threshold} threshold={cat.threshold} /></span>}
+                  </div>
+                  {open && s.photo && <SectionCheckDetail photo={s.photo} scored={s.scored} planogram={planograms.find((p) => p.id === cat.planogramId)} storeId={store.id} canReview={canReview} onReview={onReview} onDispute={onDispute} onRecheck={onRecheck} />}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function StoreComplianceView(props) {
+  return (
+    <div>
+      <h2 className="text-lg font-bold text-slate-800 mb-1">Compliance</h2>
+      <p className="text-sm text-slate-500 mb-4">How closely {props.store.name} matches the live planograms, from the section photos uploaded in Photo Collection. Each miss becomes a task in Task Management.</p>
+      <StoreComplianceBody {...props} />
+    </div>
+  );
+}
+
+// Space Planner → Compliance: every store against every category, the reviewer queue, and misses that repeat across stores.
+function ComplianceModule({ stores, planograms, products, productSchema, settings, onReview, onDispute, onRecheck, onGoSettings }) {
+  const [region, setRegion] = useState("all");
+  const [openStore, setOpenStore] = useState(null);
+  const upcOf = (prod) => getAttrByLabel(prod, productSchema, ["upc"]);
+  const regions = React.useMemo(() => [...new Set(stores.map((s) => s.region).filter(Boolean))].sort(), [stores]);
+  const matrix = React.useMemo(() => complianceMatrix({ stores: stores.filter((s) => region === "all" || s.region === region), planograms, products, settings, statusOf: effectivePlanogramStatus, upcOf }), [stores, planograms, products, settings, region, productSchema]);
+  const queue = React.useMemo(() => reviewQueue({ stores, planograms, products, settings, statusOf: effectivePlanogramStatus }), [stores, planograms, products, settings]);
+  const sameMiss = React.useMemo(() => sameMissReport({ rows: matrix.rows, settings }), [matrix, settings]);
+  const accuracy = React.useMemo(() => aiAccuracy(stores), [stores]);
+  const opened = openStore && stores.find((s) => s.id === openStore);
+  const cell = (c) => !c ? <span className="text-slate-300">·</span> : c.score === null ? <span className="text-slate-400">No photos</span> : <span className={`inline-block rounded px-1.5 py-0.5 font-semibold ${c.pass ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-red-700"}`}>{c.score}%</span>;
+  const exportCsv = () => {
+    const q = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const rows = [["Store", "Region", "Overall", ...matrix.categories]];
+    matrix.rows.forEach((r) => rows.push([r.name, r.region, r.overall.score ?? "", ...matrix.categories.map((c) => r.byCategory[c]?.score ?? "")]));
+    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([rows.map((r) => r.map(q).join(",")).join("\n")], { type: "text/csv;charset=utf-8" })); a.download = "compliance.csv"; a.click(); URL.revokeObjectURL(a.href);
+  };
+  if (opened) return (
+    <div className="space-y-3">
+      <button className={btnGhost} onClick={() => setOpenStore(null)}><ChevronLeft size={13} /> All stores</button>
+      <h2 className="text-lg font-bold text-slate-800">{opened.name}</h2>
+      <StoreComplianceBody store={opened} planograms={planograms} products={products} productSchema={productSchema} settings={settings} canReview onReview={onReview} onDispute={onDispute} onRecheck={onRecheck} />
+    </div>
+  );
+  return (
+    <div className="space-y-5">
+      <div>
+        <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2"><Eye size={18} className="text-amber-500" /> Compliance</h2>
+        <p className="text-xs text-slate-500 mt-1 max-w-3xl">Each store's section photos, compared with the live planogram by AI and scored on item placement, facings and unplanned items. Weights and pass marks are in Settings. <button className="underline" onClick={onGoSettings}>Open Settings</button></p>
+      </div>
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        {[["Stores with a score", matrix.rows.filter((r) => r.overall.score !== null).length + " of " + matrix.rows.length], ["Passing", matrix.rows.filter((r) => r.overall.pass).length], ["Waiting for review", queue.length], ["AI agreed with reviewers", accuracy.rate === null ? "No reviews yet" : `${Math.round(accuracy.rate * 100)}% of ${accuracy.reviewed}`]].map(([l, v]) => (
+          <div key={l} className="bg-white border border-slate-200 rounded-lg px-3 py-2.5"><div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">{l}</div><div className="text-xl font-bold text-slate-800">{v}</div></div>
+        ))}
+      </div>
+      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-3 py-2 border-b border-slate-200 flex items-center justify-between gap-2 flex-wrap">
+          <h3 className="text-sm font-semibold text-slate-800">Score by store and category</h3>
+          <div className="flex items-center gap-2">
+            {regions.length > 0 && <select className={inputCls + " py-1 text-xs w-auto"} value={region} onChange={(e) => setRegion(e.target.value)}><option value="all">All regions</option>{regions.map((r) => <option key={r} value={r}>{r}</option>)}</select>}
+            <button className={btnGhost} onClick={exportCsv}>Download CSV</button>
+          </div>
+        </div>
+        {matrix.rows.length === 0 ? <p className="text-sm text-slate-500 italic p-4">No store has a live planogram assigned yet.</p> : (
+          <div className="overflow-x-auto"><table className="text-xs min-w-full">
+            <thead><tr className="text-left text-[11px] font-semibold uppercase tracking-wide text-slate-500 border-b border-slate-200"><th className="py-1.5 px-3">Store</th><th className="py-1.5 px-2">Overall</th>{matrix.categories.map((c) => <th key={c} className="py-1.5 px-2">{c}</th>)}</tr></thead>
+            <tbody>
+              {matrix.rows.map((r) => (
+                <tr key={r.storeId} className="border-b border-slate-100 hover:bg-slate-50 cursor-pointer" onClick={() => setOpenStore(r.storeId)}>
+                  <td className="py-1.5 px-3 font-medium text-slate-700 whitespace-nowrap">{r.name}{r.region && <span className="text-slate-400 font-normal"> · {r.region}</span>}</td>
+                  <td className="py-1.5 px-2">{cell({ score: r.overall.score, pass: r.overall.pass })}</td>
+                  {matrix.categories.map((c) => <td key={c} className="py-1.5 px-2">{cell(r.byCategory[c])}</td>)}
+                </tr>
+              ))}
+              <tr className="bg-slate-50 font-semibold text-slate-600"><td className="py-1.5 px-3">Stores passing</td><td />{matrix.categories.map((c) => <td key={c} className="py-1.5 px-2">{matrix.summary[c].passing} of {matrix.summary[c].scored}</td>)}</tr>
+            </tbody>
+          </table></div>
+        )}
+      </div>
+      {sameMiss.length > 0 && (
+        <div className="bg-white border border-amber-200 rounded-lg p-3">
+          <h3 className="text-sm font-semibold text-amber-800 mb-1">The same miss at many stores</h3>
+          <p className="text-[11px] text-slate-500 mb-1.5">When many stores get the same spot wrong, the planogram may not be workable there.</p>
+          <ul className="space-y-0.5 text-xs text-slate-700">{sameMiss.slice(0, 15).map((m) => <li key={m.planogramId + m.sectionIndex + m.ref}><span className="font-semibold">{m.planogramName}</span>, section {m.sectionIndex + 1}, shelf {m.shelf} #{m.position}: {m.name}, wrong at {m.failed} of {m.scored} stores</li>)}</ul>
+        </div>
+      )}
+      <div className="bg-white border border-slate-200 rounded-lg p-3">
+        <h3 className="text-sm font-semibold text-slate-800 mb-1.5">Waiting for review <span className="font-normal text-slate-400">({queue.length})</span></h3>
+        {queue.length === 0 ? <p className="text-xs text-slate-500">Nothing is waiting. Positions the AI is unsure about, and results a store disputes, appear here.</p> : (
+          <ul className="divide-y divide-slate-100">{queue.slice(0, 30).map((q) => (
+            <li key={q.photoId + q.position.ref} className="py-1.5 flex items-center justify-between gap-2 text-xs">
+              <span className="text-slate-700"><span className="font-semibold">{q.storeName}</span> · {q.planogramName}, section {q.sectionIndex + 1}, shelf {q.position.shelf} #{q.position.position}: {q.position.name} <span className="text-slate-400">({q.reason}{q.disputeNote ? `: "${q.disputeNote}"` : ""})</span></span>
+              <span className="shrink-0"><button className={btnGhost + " mr-1"} onClick={() => onReview(q.storeId, q.photoId, q.position.ref, "ok")}>Correct</button><button className={btnGhost} onClick={() => onReview(q.storeId, q.photoId, q.position.ref, "fail")}>Needs fixing</button></span>
+            </li>))}</ul>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ComplianceSettingsPanel({ settings, onChange, planograms }) {
+  const categories = React.useMemo(() => [...new Set((planograms || []).map((p) => p.category).filter(Boolean))].sort(), [planograms]);
+  const set = (patch) => onChange({ ...settings, ...patch });
+  const num = (v) => (v === "" ? "" : Math.max(0, Number(v)));
+  const setByCat = (cat, v) => { const next = { ...settings.threshold.byCategory }; if (v === "" || Number(v) <= 0) delete next[cat]; else next[cat] = Math.min(100, Number(v)); set({ threshold: { ...settings.threshold, byCategory: next } }); };
+  const W = [["placement", "Item in its place"], ["facings", "Facing count"], ["extras", "No unplanned items"], ["tags", "Shelf tag present"]];
+  return (
+    <div className="space-y-4">
+      <div>
+        <h4 className="text-xs font-semibold text-slate-700 mb-1">Score weights</h4>
+        <p className="text-[11px] text-slate-500 mb-1.5">A section's score is the weighted average of these, over what could be judged from the photo. A weight of 0 means it is reported but does not change the score. Shelf tags start at 0.</p>
+        <div className="grid sm:grid-cols-2 gap-x-6 gap-y-1.5">{W.map(([k, label]) => (
+          <label key={k} className="flex items-center gap-2 text-xs text-slate-600"><input type="number" min="0" step="5" className={inputCls + " w-20 py-1"} value={settings.weights[k] ?? ""} onChange={(e) => set({ weights: { ...settings.weights, [k]: num(e.target.value) } })} />{label}</label>
+        ))}</div>
+      </div>
+      <div>
+        <h4 className="text-xs font-semibold text-slate-700 mb-1">Pass mark (percent)</h4>
+        <label className="flex items-center gap-2 text-xs text-slate-600 mb-2"><input type="number" min="1" max="100" className={inputCls + " w-20 py-1"} value={settings.threshold.default} onChange={(e) => set({ threshold: { ...settings.threshold, default: num(e.target.value) } })} />for every category unless set below</label>
+        {categories.length > 0 && <div className="grid sm:grid-cols-2 gap-x-6 gap-y-1.5">{categories.map((c) => (
+          <label key={c} className="flex items-center gap-2 text-xs text-slate-600"><input type="number" min="1" max="100" className={inputCls + " w-20 py-1"} placeholder={String(settings.threshold.default)} value={settings.threshold.byCategory[c] ?? ""} onChange={(e) => setByCat(c, e.target.value)} />{c}</label>
+        ))}</div>}
+      </div>
+      <div className="grid sm:grid-cols-2 gap-x-6 gap-y-1.5">
+        <label className="flex items-center gap-2 text-xs text-slate-600"><input type="number" min="0" max="100" className={inputCls + " w-20 py-1"} value={Math.round(settings.minConfidence * 100)} onChange={(e) => set({ minConfidence: Math.min(1, num(e.target.value) / 100) })} />% AI confidence needed (below this, a person reviews)</label>
+        <label className="flex items-center gap-2 text-xs text-slate-600"><input type="number" min="1" className={inputCls + " w-20 py-1"} value={settings.taskDueDays} onChange={(e) => set({ taskDueDays: Math.max(1, num(e.target.value)) })} />days to fix a miss (task due date)</label>
+        <label className="flex items-center gap-2 text-xs text-slate-600"><input type="number" min="1" className={inputCls + " w-20 py-1"} value={settings.dailyChecksPerStore} onChange={(e) => set({ dailyChecksPerStore: Math.max(1, num(e.target.value)) })} />photo checks per store per day (each is one AI call)</label>
+        <label className="flex items-center gap-2 text-xs text-slate-600"><input type="number" min="2" className={inputCls + " w-20 py-1"} value={settings.sameMissStores} onChange={(e) => set({ sameMissStores: Math.max(2, num(e.target.value)) })} />stores with the same miss before it's flagged as a planogram problem</label>
+      </div>
+    </div>
+  );
+}
+
 const STORE_ASSISTANT_NAV = [
   { id: "myStore", label: "My Store", icon: Store },
   { id: "myActivities", label: "My Activities", icon: Layers },
   { id: "taskManagement", label: "Task Management", icon: Check },
   { id: "storeFeedback", label: "Store Feedback", icon: AlertTriangle },
   { id: "photoCollection", label: "Photo Collection", icon: ImageIcon },
+  { id: "compliance", label: "Compliance", icon: Eye },
   { id: "askTandom", label: "Ask Tandom", icon: Sparkles },
 ];
 
-function StoreAssistantModule({ onSwitchMode, canAssort, isRegional, lockedStore, onSignOut, stores, planograms, products, fixtures, selectedStoreId, onSelectStore, onExitToPlanner, onSetExecutionStatus, onCompleteExecution, onMarkReviewed, onToggleItemCheck, onAddIssue, onAddPhoto, onDeletePhoto, onAddTask, onUpdateTask, onDeleteTask, onTaskSynced, taskTypes, onUpdateTaskTypes }) {
+function StoreAssistantModule({ complianceSettings, onSubmitCompliancePhoto, onReviewCompliance, onDisputeCompliance, onRecheckCompliance, productSchema, onToggleOrdered, onSwitchMode, canAssort, isRegional, lockedStore, onSignOut, stores, planograms, products, fixtures, selectedStoreId, onSelectStore, onExitToPlanner, onSetExecutionStatus, onCompleteExecution, onMarkReviewed, onToggleItemCheck, onAddIssue, onAddPhoto, onDeletePhoto, onAddTask, onUpdateTask, onDeleteTask, onTaskSynced, taskTypes, onUpdateTaskTypes }) {
   const [section, setSection] = useState("myActivities");
   const store = stores.find((s) => s.id === selectedStoreId);
 
@@ -11308,6 +12068,7 @@ function StoreAssistantModule({ onSwitchMode, canAssort, isRegional, lockedStore
               <item.icon size={16} /> {item.label}
             </button>
           ))}
+          {onSwitchMode && <ModeSwitcher current="storeAssistant" onSwitch={onSwitchMode} canAssort={canAssort} nav />}
         </nav>
         <div className="px-4 py-3 border-t border-slate-800 space-y-2">
           <div className="text-xs">
@@ -11319,7 +12080,7 @@ function StoreAssistantModule({ onSwitchMode, canAssort, isRegional, lockedStore
               <RefreshCw size={11} /> Switch store
             </button>
           )}
-          {onSwitchMode ? <ModeSwitcher current="storeAssistant" onSwitch={onSwitchMode} canAssort={canAssort} /> : onExitToPlanner && (
+          {!onSwitchMode && onExitToPlanner && (
             <button onClick={onExitToPlanner} className="text-xs text-slate-400 hover:text-white flex items-center gap-1">
               <LogOut size={11} /> Exit to Tandom Studio
             </button>
@@ -11333,10 +12094,11 @@ function StoreAssistantModule({ onSwitchMode, canAssort, isRegional, lockedStore
       </div>
       <div className="flex-1 p-6 max-w-4xl">
         {section === "myStore" && <MyStoreView store={store} planograms={planograms} />}
-        {section === "myActivities" && <MyActivitiesView store={store} planograms={planograms} products={products} fixtures={fixtures} onSetExecutionStatus={onSetExecutionStatus} onCompleteExecution={onCompleteExecution} onMarkReviewed={onMarkReviewed} onToggleItemCheck={onToggleItemCheck} onAddIssue={onAddIssue} onTaskSynced={onTaskSynced} />}
+        {section === "myActivities" && <MyActivitiesView productSchema={productSchema} onToggleOrdered={onToggleOrdered} store={store} planograms={planograms} products={products} fixtures={fixtures} onSetExecutionStatus={onSetExecutionStatus} onCompleteExecution={onCompleteExecution} onMarkReviewed={onMarkReviewed} onToggleItemCheck={onToggleItemCheck} onAddIssue={onAddIssue} onTaskSynced={onTaskSynced} />}
         {section === "taskManagement" && <TaskManagementView store={store} taskTypes={taskTypes} onAddTask={onAddTask} onUpdateTask={onUpdateTask} onDeleteTask={onDeleteTask} onUpdateTaskTypes={onUpdateTaskTypes} />}
         {section === "storeFeedback" && <StoreFeedbackViewSA store={store} planograms={planograms} />}
-        {section === "photoCollection" && <PhotoCollectionView store={store} planograms={planograms} onAddPhoto={onAddPhoto} onDeletePhoto={onDeletePhoto} />}
+        {section === "photoCollection" && <PhotoCollectionView store={store} planograms={planograms} complianceSettings={complianceSettings} onSubmitCompliancePhoto={onSubmitCompliancePhoto} onAddPhoto={onAddPhoto} onDeletePhoto={onDeletePhoto} />}
+        {section === "compliance" && <StoreComplianceView store={store} planograms={planograms} products={products} productSchema={productSchema} settings={complianceSettings} canReview={!lockedStore} onReview={onReviewCompliance} onDispute={onDisputeCompliance} onRecheck={onRecheckCompliance} />}
         {section === "escalations" && <RegionalEscalationsView />}
         {section === "askTandom" && <AskTandomPanel storeId={store.id} storeName={store.name} onTaskSynced={onTaskSynced} />}
       </div>
@@ -11427,7 +12189,11 @@ function findPromoConflicts(events) {
   return conflicts;
 }
 
-function EventForm({ event, eventTypes, planograms, onSave, onCancel, onDelete }) {
+// Event types are listed A–Z wherever someone picks or scans them, however they were added
+const sortEventTypes = (types) => [...types].sort((a, b) => String(a.label || "").localeCompare(String(b.label || ""), undefined, { sensitivity: "base" }));
+
+function EventForm({ event, eventTypes: eventTypesRaw, planograms, onSave, onCancel, onDelete }) {
+  const eventTypes = React.useMemo(() => sortEventTypes(eventTypesRaw), [eventTypesRaw]);
   const [name, setName] = useState(event?.name || "");
   const [type, setType] = useState(event?.type || eventTypes[0]?.id || "");
   const [category, setCategory] = useState(event?.category || "");
@@ -11537,7 +12303,8 @@ function EventForm({ event, eventTypes, planograms, onSave, onCancel, onDelete }
   );
 }
 
-function EventPlannerModule({ onSwitchMode, canAssort, onSignOut, events, eventTypes, planograms, onCreateEvent, onUpdateEvent, onDeleteEvent, onUpdateEventTypes, onExitToPlanner }) {
+function EventPlannerModule({ onSwitchMode, canAssort, onSignOut, events, eventTypes: eventTypesRaw, planograms, onCreateEvent, onUpdateEvent, onDeleteEvent, onUpdateEventTypes, onExitToPlanner }) {
+  const eventTypes = React.useMemo(() => sortEventTypes(eventTypesRaw), [eventTypesRaw]);
   const today = new Date();
   const [viewMonth, setViewMonth] = useState(today.getMonth()); // 0-11
   const [viewYear, setViewYear] = useState(today.getFullYear());
@@ -11725,7 +12492,7 @@ function EventPlannerModule({ onSwitchMode, canAssort, onSignOut, events, eventT
 
       {managingTypes && (
         <EventTypeManagerModal
-          eventTypes={eventTypes}
+          eventTypes={eventTypesRaw}
           onSave={(next) => { onUpdateEventTypes(next); setManagingTypes(false); }}
           onClose={() => setManagingTypes(false)}
         />
@@ -13985,6 +14752,8 @@ function AppContent({ session }) {
   const [eventTypes, setEventTypes] = useState(DEFAULT_EVENT_TYPES); // customizable event type list
   const [taskTypes, setTaskTypes] = useState(DEFAULT_TASK_TYPES); // customizable Store Assistant task type list
   const [resetThresholds, setResetThresholds] = useState([]); // [{category, low, high}] — Reset Drafting Agent's Sales/Space Index bounds, per planogram category
+  const [complianceSettings, setComplianceSettings] = useState(() => mergeComplianceSettings(null)); // photo compliance weights, pass marks, task timing (see supabase/functions/_shared/compliance.js)
+  const [laborSettings, setLaborSettings] = useState(() => mergeLaborSettings(null)); // reset labor standards, weekly capacity and labor pools (see src/lib/labor.js)
   const [dosTargets, setDosTargets] = useState([]); // [{category, days}] — days of supply the shelf should hold, per planogram Category (no row = no check)
   const [draftingReset, setDraftingReset] = useState(false);
   const [proposals, setProposals] = useState({ loaded: false, rows: [] }); // pending agent Proposals (see ResetDraftQueue)
@@ -14020,7 +14789,7 @@ function AppContent({ session }) {
 
     (async () => {
       try {
-        const [pSchema, fSchema, pogSchema, storeSch, pkField, imgRepo, upcLk, capWarn, prods, fixs, pogs, perf, strs, savedMode, savedStoreId, savedEvents, savedEventTypes, savedTaskTypes, savedResetThresholds, savedDosTargets] = await Promise.all([
+        const [pSchema, fSchema, pogSchema, storeSch, pkField, imgRepo, upcLk, capWarn, prods, fixs, pogs, perf, strs, savedMode, savedStoreId, savedEvents, savedEventTypes, savedTaskTypes, savedResetThresholds, savedDosTargets, savedLabor, savedCompliance] = await Promise.all([
           safeGet("schema:product"),
           safeGet("schema:fixture"),
           safeGet("schema:planogram"),
@@ -14041,6 +14810,8 @@ function AppContent({ session }) {
           safeGet("schema:taskType"),
           safeGet("schema:resetThresholds"),
           safeGet("schema:dosTargets"),
+          safeGet("schema:laborSettings"),
+          safeGet("schema:complianceSettings"),
         ]);
         if (settled) return; // the timeout already fired and the app moved on — don't clobber state after the fact
         if (pSchema) setProductSchema(JSON.parse(pSchema));
@@ -14059,6 +14830,8 @@ function AppContent({ session }) {
         if (savedTaskTypes) setTaskTypes(JSON.parse(savedTaskTypes));
         if (savedResetThresholds) setResetThresholds(JSON.parse(savedResetThresholds));
         if (savedDosTargets) setDosTargets(JSON.parse(savedDosTargets));
+        if (savedLabor) setLaborSettings(mergeLaborSettings(JSON.parse(savedLabor)));
+        if (savedCompliance) setComplianceSettings(mergeComplianceSettings(JSON.parse(savedCompliance)));
         setProducts(prods);
         setFixtures(fixs);
         setPlanograms(pogs);
@@ -14249,6 +15022,71 @@ function AppContent({ session }) {
   const updateDosTargets = (next) => {
     setDosTargets(next);
     safeSet("schema:dosTargets", JSON.stringify(next));
+  };
+  const updateComplianceSettings = (next) => {
+    const merged = mergeComplianceSettings(next);
+    setComplianceSettings(merged);
+    safeSet("schema:complianceSettings", JSON.stringify(merged));
+  };
+  // Photo compliance. A compliance photo of one planogram section is checked by the compliance-check function; the raw findings are
+  // saved on the photo, and the score is always recomputed from them (so changing weights or pass marks re-scores old photos).
+  const replaceStorePhoto = (storeId, photoId, fn, { syncTasks } = {}) => {
+    setStores((prev) => prev.map((st) => {
+      if (st.id !== storeId) return st;
+      const photos = (st.photos || []).map((ph) => (ph.id === photoId ? fn(ph) : ph));
+      let next = { ...st, photos };
+      if (syncTasks) {
+        const photo = photos.find((ph) => ph.id === photoId);
+        const pg = photo?.compliance && planograms.find((x) => x.id === photo.compliance.planogramId);
+        if (pg) next = { ...next, tasks: syncFixTasks({ tasks: st.tasks || [], photo, planogram: pg, products, settings: complianceSettings, today: todayISO(), newId: uid }) };
+      }
+      saveIndexed("store", next);
+      return next;
+    }));
+  };
+  const submitCompliancePhoto = async (storeId, photo, planogramId, sectionIndex) => {
+    const store = stores.find((x) => x.id === storeId);
+    const doneToday = (store?.photos || []).filter((ph) => (ph.compliance?.checkedAt || "").slice(0, 10) === todayISO()).length;
+    if (doneToday >= complianceSettings.dailyChecksPerStore) return { ok: false, error: `This store has used its ${complianceSettings.dailyChecksPerStore} photo checks for today. The photo was not saved; try again tomorrow.` };
+    const base = { ...photo, compliance: { planogramId, sectionIndex, status: "checking", reviews: {}, disputes: {} } };
+    addStorePhoto(storeId, base);
+    try {
+      const data = await invokeEdgeFunction("compliance-check", { storeId, planogramId, sectionIndex, imageData: photo.imageData });
+      replaceStorePhoto(storeId, photo.id, (ph) => ({ ...ph, compliance: { ...ph.compliance, status: "checked", result: data.result, checkedAt: new Date().toISOString() } }), { syncTasks: true });
+      return { ok: true, usable: data.result?.quality?.usable !== false, reason: data.result?.quality?.reason || "" };
+    } catch (e) {
+      replaceStorePhoto(storeId, photo.id, (ph) => ({ ...ph, compliance: { ...ph.compliance, status: "failed", error: e.message } }));
+      return { ok: false, error: e.message, saved: true };
+    }
+  };
+  const recheckCompliancePhoto = async (storeId, photo) => {
+    replaceStorePhoto(storeId, photo.id, (ph) => ({ ...ph, compliance: { ...ph.compliance, status: "checking", error: undefined } }));
+    try {
+      const data = await invokeEdgeFunction("compliance-check", { storeId, planogramId: photo.compliance.planogramId, sectionIndex: photo.compliance.sectionIndex, imageData: photo.imageData });
+      replaceStorePhoto(storeId, photo.id, (ph) => ({ ...ph, compliance: { ...ph.compliance, status: "checked", result: data.result, checkedAt: new Date().toISOString(), reviews: {}, disputes: {} } }), { syncTasks: true });
+    } catch (e) {
+      replaceStorePhoto(storeId, photo.id, (ph) => ({ ...ph, compliance: { ...ph.compliance, status: "failed", error: e.message } }));
+    }
+  };
+  const reviewComplianceItem = (storeId, photoId, ref, decision) => {
+    replaceStorePhoto(storeId, photoId, (ph) => ({ ...ph, compliance: { ...ph.compliance, reviews: { ...ph.compliance.reviews, [ref]: { decision, by: userRole, at: new Date().toISOString() } } } }), { syncTasks: true });
+  };
+  const disputeComplianceItem = (storeId, photoId, ref, note) => {
+    replaceStorePhoto(storeId, photoId, (ph) => ({ ...ph, compliance: { ...ph.compliance, disputes: { ...ph.compliance.disputes, [ref]: { note: String(note || "").slice(0, 300), at: new Date().toISOString() } } } }));
+  };
+  const updateLaborSettings = (next) => {
+    const merged = mergeLaborSettings(next);
+    setLaborSettings(merged);
+    safeSet("schema:laborSettings", JSON.stringify(merged));
+  };
+  // a planogram's own labor pool (store associates or an outside crew), set from the Reset Schedule tab
+  const setPlanogramLaborPool = (planogramId, pool) => {
+    setPlanograms((prev) => prev.map((p) => {
+      if (p.id !== planogramId) return p;
+      const next = { ...p, laborPool: pool === "store" || pool === "crew" ? pool : undefined };
+      saveIndexed("planogram", next);
+      return next;
+    }));
   };
 
 
@@ -14490,15 +15328,20 @@ function AppContent({ session }) {
   // Planogram Lifecycle) — done as ONE atomic state update rather than calling
   // setPlanogramExecutionStatus and promoteToLive separately, since two sequential updates
   // built off the same stale `planogram` snapshot could silently drop one of the two changes.
-  const completeStoreExecution = (planogramId, storeId) => {
+  const completeStoreExecution = (planogramId, storeId, hoursSpent) => {
     setPlanograms((prev) => {
       const target = prev.find((p) => p.id === planogramId);
       if (!target) return prev;
       const wasPending = (target.status || "wip") === "pending";
       const nowISO = new Date().toISOString();
+      // what the labor standards said this reset would take, kept next to the hours the store reports so the two can be compared later
+      // (the version it replaces is retired below, so this is the last moment it can be measured)
+      let estimatedHours = null;
+      try { estimatedHours = estimateResetHours(countResetChanges(target, getPredecessorPlanogram(target, prev)), laborSettings, target.category).hours || null; } catch { /* no estimate */ }
+      const spent = Number(hoursSpent);
       const updatedTarget = {
         ...target,
-        execution: { ...target.execution, [storeId]: { status: "completed", updatedAt: nowISO, completedAt: nowISO } },
+        execution: { ...target.execution, [storeId]: { status: "completed", updatedAt: nowISO, completedAt: nowISO, ...(spent > 0 ? { hoursSpent: Math.round(spent * 100) / 100 } : {}), ...(estimatedHours ? { estimatedHours } : {}) } },
         status: wasPending ? "live" : target.status,
       };
       saveIndexed("planogram", updatedTarget);
@@ -14566,6 +15409,17 @@ function AppContent({ session }) {
           ? { ...p.execution, [storeId]: { status: "in_progress", updatedAt: new Date().toISOString(), completedAt: p.execution?.[storeId]?.completedAt || null } }
           : p.execution,
       };
+      saveIndexed("planogram", next);
+      return next;
+    }));
+  };
+
+  // Order list: a store ticks an item once it has been ordered. Saved on the planogram, per store, like itemChecks.
+  const toggleOrdered = (planogramId, storeId, productId) => {
+    setPlanograms((prev) => prev.map((p) => {
+      if (p.id !== planogramId) return p;
+      const cur = p.orderChecks?.[storeId] || {};
+      const next = { ...p, orderChecks: { ...p.orderChecks, [storeId]: { ...cur, [productId]: !cur[productId] } } };
       saveIndexed("planogram", next);
       return next;
     }));
@@ -14655,6 +15509,13 @@ function AppContent({ session }) {
         onCompleteExecution={completeStoreExecution}
         onMarkReviewed={markPlanogramReviewed}
         onToggleItemCheck={toggleItemCheck}
+        onToggleOrdered={toggleOrdered}
+        complianceSettings={complianceSettings}
+        onSubmitCompliancePhoto={submitCompliancePhoto}
+        onReviewCompliance={reviewComplianceItem}
+        onDisputeCompliance={disputeComplianceItem}
+        onRecheckCompliance={recheckCompliancePhoto}
+        productSchema={productSchema}
         onAddIssue={addPlanogramIssue}
         onAddPhoto={addStorePhoto}
         onDeletePhoto={deleteStorePhoto}
@@ -14784,6 +15645,8 @@ function AppContent({ session }) {
           <TabButton active={tab === "analysis"} onClick={() => setTab("analysis")} icon={BarChart3}>Analysis</TabButton>
           {isPlanner && <TabButton active={tab === "resetImpact"} onClick={() => setTab("resetImpact")} icon={TrendingUp}>Reset Impact</TabButton>}
           <TabButton active={tab === "storeFeedback"} onClick={() => setTab("storeFeedback")} icon={AlertTriangle}>Store Feedback</TabButton>
+          {isPlanner && <TabButton active={tab === "compliance"} onClick={() => setTab("compliance")} icon={Eye}>Compliance</TabButton>}
+          {isPlanner && <TabButton active={tab === "resetSchedule"} onClick={() => setTab("resetSchedule")} icon={CalendarDays}>Reset Schedule</TabButton>}
           {isPlanner && <TabButton active={tab === "execution"} onClick={() => setTab("execution")} icon={Mail} badge={openEscalations}>Execution Monitoring</TabButton>}
           {isAdmin && <TabButton active={tab === "usage"} onClick={() => setTab("usage")} icon={Users}>Usage</TabButton>}
           <TabButton active={tab === "schema"} onClick={() => setTab("schema")} icon={Settings2}>Settings</TabButton>
@@ -14900,6 +15763,11 @@ function AppContent({ session }) {
           <UsageView />
         ) : tab === "resetImpact" && isPlanner ? (
           <ResetImpactModule planograms={planograms} stores={stores} storeSchema={storeSchema} planogramSchema={planogramSchema} />
+        ) : tab === "compliance" && isPlanner ? (
+          <ComplianceModule stores={stores} planograms={planograms} products={products} productSchema={productSchema} settings={complianceSettings}
+            onReview={reviewComplianceItem} onDispute={disputeComplianceItem} onRecheck={recheckCompliancePhoto} onGoSettings={() => setTab("schema")} />
+        ) : tab === "resetSchedule" && isPlanner ? (
+          <ResetScheduleModule planograms={planograms} stores={stores} settings={laborSettings} events={events} eventTypes={eventTypes} onUpdateSettings={updateLaborSettings} onSetPlanogramPool={setPlanogramLaborPool} onGoSettings={() => setTab("schema")} />
         ) : tab === "execution" && isPlanner ? (
           <ExecutionFollowupModule onEscalationsChanged={setOpenEscalations} onStoresChanged={refreshStores} />
         ) : tab === "storeFeedback" ? (
@@ -15112,6 +15980,19 @@ function AppContent({ session }) {
               <h3 className="text-sm font-semibold text-slate-800 mb-1 flex items-center gap-1.5"><Sparkles size={15} className="text-amber-500" /> Days of Supply Targets</h3>
               <p className="text-xs text-slate-500 mb-3">How many days of sales the shelf should hold, by planogram Category. The Reset Drafting Agent weighs this alongside the Sales/Space Index: it will not cut a product below its target, adds facings or height where the shelf runs short, and trims a shelf holding far more than it needs. Leave a category blank to skip the check. A product can carry its own target on its product page.</p>
               <DosTargetsEditor planograms={planograms} dosTargets={dosTargets} onChange={updateDosTargets} />
+            </div>
+
+            <div className="bg-white rounded-lg border border-slate-200 p-4 mt-6">
+              <h3 className="text-sm font-semibold text-slate-800 mb-1 flex items-center gap-1.5"><CalendarDays size={15} className="text-amber-500" /> Reset Labor</h3>
+              <p className="text-xs text-slate-500 mb-3">How long resets take and how many hours each store can give them each week. The Reset Schedule tab uses these to estimate hours and spread the work.</p>
+              <LaborSettingsPanel settings={laborSettings} onChange={updateLaborSettings} planograms={planograms} stores={stores} eventTypes={eventTypes}
+                onAddBlackoutType={() => updateEventTypes([...eventTypes, { id: "blackout", label: "Blackout", color: "#64748b" }])} />
+            </div>
+
+            <div className="bg-white rounded-lg border border-slate-200 p-4 mt-6">
+              <h3 className="text-sm font-semibold text-slate-800 mb-1 flex items-center gap-1.5"><Eye size={15} className="text-amber-500" /> Photo Compliance</h3>
+              <p className="text-xs text-slate-500 mb-3">How store photos of planogram sections are scored, and when a store passes.</p>
+              <ComplianceSettingsPanel settings={complianceSettings} onChange={updateComplianceSettings} planograms={planograms} />
             </div>
           </div>
         )}

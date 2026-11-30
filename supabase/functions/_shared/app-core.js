@@ -366,6 +366,47 @@ const HELP_SECTIONS = [
     ],
   },
   {
+    id: "orderList",
+    title: "Items to Order (Store Assistant)",
+    blocks: [
+      { type: "p", text: "At the top of **My Activities**, **Items to order** lists the new items a store needs for sets that are coming. It looks at Pending planograms assigned to the store and lists each item that is **not on the planogram it replaces** (every item, if there is no earlier version). Sets already completed or rejected by the store are left out." },
+      { type: "ul", items: [
+        "**Units** are what the planogram holds for the item (facings × high × deep, plus caps). **Cases** rounds that up to whole cases when the product has a case pack. Treat both as a starting point, not a forecast.",
+        "Tick **Ordered** once the item is on order. It is saved for that store and set.",
+        "**Download CSV** exports the list.",
+      ] },
+    ],
+  },
+  {
+    id: "photoCompliance",
+    title: "Photo Compliance",
+    blocks: [
+      { type: "p", text: "Stores upload one photo per planogram section in **Store Assistant → Photo Collection** (choose *Compliance Photo*, the planogram and the section). An AI compares the photo with the planogram and the result appears on the store's **Compliance** page and in the Space Planner's **Compliance** tab." },
+      { type: "ul", items: [
+        "**Photo tips:** straight on, the whole section from top shelf to bottom, in good light. Blurry, dark or partial photos are rejected so the store can retake them.",
+        "**Score:** a section's score is the weighted average of item in its place, facing count and no unplanned items (weights in **Settings → Photo Compliance**). Shelf tags are reported but weigh 0 until you change it. Empty slots from stock-outs are shown separately and are not misses.",
+        "**Pass or fail:** each category has a pass mark (default 90%, settable per category). Only the latest photo of each section of a Live planogram counts. Photos of sets that are not live yet are kept but not scored.",
+        "**Tasks:** each miss becomes a task in the store's Task Management with a due date. A new photo of the section closes the tasks it shows as fixed.",
+        "**Review:** positions the AI is unsure about, and results a store disagrees with, wait in the planner's review queue (and on the store's Compliance page for managers). A person's decision settles the position. The tab also shows how often reviewers agree with the AI.",
+        "**Same miss at many stores** flags planograms that may not be workable as drawn.",
+      ] },
+    ],
+  },
+  {
+    id: "resetSchedule",
+    title: "Reset Schedule",
+    blocks: [
+      { type: "p", text: "The **Reset Schedule** tab (Admins and Category Managers) estimates the hours each approved or pending planogram reset will take at every store it is assigned to, and suggests which weeks to do the work in so no store is overloaded. It is **advisory**: it does not create tasks or change any dates." },
+      { type: "ul", items: [
+        "**Hours** come from what changes against the version the planogram replaces: new items, removed items, items moved, facing, stack or cap changes, and fixtures added, removed or repositioned, each with a time standard. Open a planogram in the **By planogram** table to see the arithmetic. With no earlier version it is a full set.",
+        "**Weeks:** each reset must be finished between the Pending date (3 weeks before the Event Date) and the Event Date. Stores have a number of hours per week for resets, either **store associates** or an **outside reset crew** (pick who does each planogram, or set a default by category). Jobs with the least room are placed first, each in the lightest week, and a job too big for one week is split.",
+        "**Blackout weeks:** add events of type **Blackout** in the Event Planner (Manage event types adds the type). No reset is scheduled into a week they touch.",
+        "**Needs attention** lists resets that cannot fit before their event date and by how many hours, so you can move the date, add a crew or reduce the changes.",
+        "**Placeholders:** the time standards and weekly capacities in **Settings → Reset Labor** start as placeholders. When a store marks a reset complete it can enter the **hours spent**; **Estimate accuracy** compares those with the estimates and can scale the standards to match.",
+      ] },
+    ],
+  },
+  {
     id: "askTandom",
     title: "Ask Tandom",
     blocks: [

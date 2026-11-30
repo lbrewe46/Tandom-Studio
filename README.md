@@ -282,3 +282,7 @@ The **Usage** tab shows DAU / WAU / MAU, stickiness (average DAU ÷ MAU over 30 
 - The database sets the times and role itself and caps active time at the time the session has been open. Only an Admin can read the numbers, through `usage_metrics()`.
 - Admin step: re-run `supabase/schema.sql` (creates `usage_sessions` and `usage_metrics`). Until then the tracker switches itself off quietly. Numbers start from the moment it is deployed.
 - Tests: `node scripts/test-usage.mjs` (tracker) and `scripts/test-access-rules.sh` (which also runs `scripts/usage.test.sql`: the rules and the numbers, on a real Postgres).
+
+## Photo compliance
+
+Stores upload a photo of each planogram section (Store Assistant → Photo Collection → Compliance Photo → pick the planogram and section). The `compliance-check` Edge Function sends it to Claude together with the planogram's expected items and returns per-position findings with a confidence. Scoring, pass marks, tasks and roll-ups are in `supabase/functions/_shared/compliance.js` and run in the app, so changing the weights in Settings → Photo Compliance re-scores existing photos with no new AI call. Misses become tasks (type `compliance_fix`); positions the AI is unsure about, or that a store disputes, go to a review queue. Needs `ANTHROPIC_API_KEY`, the latest `supabase/schema.sql`, and `supabase functions deploy compliance-check` (the GitHub Action does it). See `supabase/functions/README.md`.

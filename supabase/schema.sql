@@ -492,6 +492,14 @@ values ('execution-followup-agent', 'Execution Follow-up Agent',
         array['store_task', 'escalation'])
 on conflict (id) do nothing;
 
+-- Photo Compliance agent: reads a store's section photo and compares it with the planogram. It writes nothing itself;
+-- the app saves the findings on the store's photo.
+insert into agents (id, name, description, allowed_target_types)
+values ('compliance-agent', 'Photo Compliance Agent',
+        'Compares a store''s photo of a planogram section with the planogram and reports, per position, what is missing, misplaced or mis-faced.',
+        array['store_photo'])
+on conflict (id) do nothing;
+
 -- One row per measured planogram version; re-measuring replaces it.
 create table if not exists reset_impacts (
   planogram_id text primary key,              -- the Live version that was measured

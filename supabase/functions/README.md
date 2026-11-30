@@ -7,6 +7,7 @@
 | `ask-tandom` | Ask Tandom chat. Calls Claude with read-only lookup tools (planograms, reset changes, tasks, issues, products, help guide) scoped to the caller's role/store. Can queue a task status change; the change is written only by a second, confirmed request | `admin`, `category_manager`, `store_associate` |
 | `reset-impact` | Reset Impact Agent: compares weekly sales before/after a Live version (Historical version = baseline) per store, against similar stores that did not reset, and saves one result per planogram in `reset_impacts` | `admin`, `category_manager` |
 | `execution-followup` | Execution Follow-up Agent: finds stores past due or stuck in Partially Completed; `apply: false` previews, `apply: true` adds reminder tasks, records escalations and closes finished ones | `admin`, `category_manager` |
+| `compliance-check` | Photo Compliance Agent: compares a store's photo of one planogram section with the planogram (one AI call per photo) and returns per-position findings with confidence; writes nothing | `admin`, `category_manager`, `regional_manager`, `store_associate` (own store / own regions) |
 
 The browser sends only planogram ids and a lookback window. Thresholds, Core / Must-Carry
 protection, scoring and all performance data are read here with the service-role key.
@@ -30,6 +31,7 @@ protection, scoring and all performance data are read here with the service-role
    supabase functions deploy ask-tandom
    supabase functions deploy reset-impact
    supabase functions deploy execution-followup
+   supabase functions deploy compliance-check
    supabase secrets set ANTHROPIC_API_KEY=...   # Ask Tandom only
    ```
 
@@ -105,3 +107,7 @@ Both are deterministic (no model call, no API key). Run the latest `supabase/sch
 - **Reset Impact:** before = the N weeks (default 8) ending on or before a store's go-live date (the day it completed execution); after = full weeks ending 7+ days later, up to N weeks; a store needs 4 after-weeks to count. The week straddling go-live is ignored. "Planogram sales" = every product on the new OR the Historical version. "vs similar stores" subtracts the change of stores that sell those products, were not assigned to the planogram's family, and were not reset by another same-category planogram in that period. Rollups (region, store, category, department, cluster, format, planogram) add up the stores' before/after totals and lift, so mixed groups stay correct.
 - **Execution Follow-up:** past due = Event Date passed and the store is not Completed/Rejected; stuck = Partially Completed longer than `stuckDays` (default 3). One reminder task per store and planogram while the first is open; escalation once overdue or stuck >= `escalateAfterDays` (default 5), once per store and planogram, flagged "repeat" when the store had escalations in the last 90 days. Nothing runs on its own: a person presses **Check stores**, reviews the preview, and confirms.
 - Tests: `scripts/test-reset-impact.mjs`, `scripts/test-execution-followup.mjs` (both in `npm run test:edge`).
+
+## Photo compliance
+
+`compliance-check` needs the same `ANTHROPIC_API_KEY` secret as Ask Tandom (optional `COMPLIANCE_MODEL`, default `claude-sonnet-5-5`) and the latest `schema.sql`, which registers `compliance-agent` (`update agents set enabled = false where id = 'compliance-agent'` switches it off). Each photo is one model call. Scoring, thresholds, tasks and roll-ups live in `_shared/compliance.js` and run in the app, so changing weights or pass marks re-scores existing photos without another AI call. Tests: `scripts/test-compliance.mjs`, `scripts/test-compliance-check.mjs`.
