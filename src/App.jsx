@@ -21,6 +21,7 @@ import { PLAN_STATUSES, buildPack, contextRows, storeGroups, planStatusLabel, pl
 import { startUsageTracking } from "./lib/usage.js";
 import { LABOR_STANDARD_FIELDS, LABOR_POOLS, mergeLaborSettings, countResetChanges, estimateResetHours, blackoutRanges, buildResetJobs, scheduleResets, laborCalibration, scaleStandards } from "./lib/labor.js";
 import { buildStoreOrderList } from "./lib/orders.js";
+import { buildDraft, draftStats, buildPlanogramFromDraft, DEFAULT_PLACEHOLDER_DIMS } from "../supabase/functions/_shared/photo-planogram.js";
 import { DEFAULT_COMPLIANCE_SETTINGS, mergeComplianceSettings, thresholdFor, expectedPositions, scoreSection, storeCompliance, fixList, syncFixTasks, complianceMatrix, sameMissReport, reviewQueue, aiAccuracy, COMPLIANCE_TASK_TYPE } from "../supabase/functions/_shared/compliance.js";
 import { coreProfile, coreForecasts, coreValueScale, buildContext, segmentTree, slowMovers, forecastFor, recommend, scopeOptions, DEFAULT_ASSUMPTIONS } from "../supabase/functions/_shared/assortment.js";
 
@@ -1898,6 +1899,7 @@ function ProductLibrary({ schema, products, primaryKeyField, imageRepo, upcLooku
   const filteredProducts = React.useMemo(() => {
     const q = query.trim().toLowerCase();
     return products.filter((p) => {
+      if (p.isPlaceholder) return false;
       if (pendingOnly && !p.pendingApproval) return false;
       if (!q) return true;
       if (p.name && p.name.toLowerCase().includes(q)) return true;
@@ -3058,7 +3060,7 @@ function buildCategoryAnalysisRows(planograms, products, stores, performance, pr
       (section.fixtures || []).forEach((fx) => {
         (fx.placements || []).forEach((pl) => {
           const product = productsById[pl.productId];
-          if (!product) return;
+          if (!product || product.isPlaceholder) return; // "?" boxes from a photo import are not analysed
           const spaceIn = getPlacementSpaceIn(product, pl);
           if (spaceIn <= 0) return;
           storeIds.forEach((storeId) => {
@@ -4148,6 +4150,18 @@ const HELP_SECTIONS = [
     ],
   },
   {
+    id: "planogramFromPhoto",
+    title: "Create a Planogram from Photos or a PDF",
+    blocks: [
+      { type: "p", text: "In **Planograms**, **Create from photos or PDF** rebuilds a shelf set you don't have a file for, so you can analyse it. Upload photos and/or a planogram PDF in left-to-right order (PDFs up to 20 pages and about 10 MB), enter the name, section width, height and the shelf fixture, then let the AI read them." },
+      { type: "ul", items: [
+        "**Draft screen first:** each shelf, from the top, lists the items the AI found, left to right, with facings. Items are matched to your **Product Library** by UPC, then by name. Change a match, search the library, fix facings, reorder, remove or add items. Nothing is created until you click **Create planogram**.",
+        "**? boxes:** items that can't be matched stay as a **?** box in their place (size set in Settings → Planograms from Photos). Add the missing product to the library and swap the **?** for it in the editor. **?** boxes are left out of sales, space and order analysis.",
+        "**What's built:** a Work-in-Progress planogram. Item widths and shelf spacing come from Product Library dimensions, not the photo, and depth, stacking and caps start at 1. Photos taken straight on, in good light, give the best results; a PDF with a product list is usually more accurate than a photo.",
+      ] },
+    ],
+  },
+  {
     id: "photoCompliance",
     title: "Photo Compliance",
     blocks: [
@@ -5081,6 +5095,216 @@ function mapProSpaceImport(parsed, { existingProducts, existingFixtures, product
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* Create a planogram from photos or a PDF. The AI reading runs in the  */
+/* planogram-from-photo Edge Function; matching and building live in    */
+/* supabase/functions/_shared/photo-planogram.js. A person reviews the  */
+/* draft here before anything is created.                               */
+/* ------------------------------------------------------------------ */
+
+const readFileAsDataUrl = (file) => new Promise((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => resolve(String(r.result));
+  r.onerror = () => reject(new Error("Couldn't read " + file.name));
+  r.readAsDataURL(file);
+});
+
+function DraftProductPicker({ products, upcOf, onPick, onClose }) {
+  const [q, setQ] = useState("");
+  const results = React.useMemo(() => {
+    const s = q.trim().toLowerCase();
+    if (!s) return [];
+    return products.filter((p) => !p.isPlaceholder && (p.name.toLowerCase().includes(s) || String(upcOf(p) || p.sku || "").toLowerCase().includes(s))).slice(0, 8);
+  }, [q, products]);
+  return (
+    <div className="mt-1 border border-slate-200 rounded bg-white p-1.5 shadow-sm">
+      <input autoFocus className={inputCls + " py-1 text-xs"} placeholder="Search the Product Library by name or UPC…" value={q} onChange={(e) => setQ(e.target.value)} />
+      <div className="max-h-40 overflow-y-auto">
+        {results.map((p) => <button key={p.id} className="block w-full text-left text-xs px-1.5 py-1 hover:bg-amber-50" onClick={() => onPick(p.id)}>{p.name}<span className="text-slate-400"> {upcOf(p) || p.sku || ""}</span></button>)}
+        {q.trim() && results.length === 0 && <div className="text-xs text-slate-400 px-1.5 py-1">No match in the library.</div>}
+      </div>
+      <button className="text-[11px] text-slate-400 hover:underline mt-1" onClick={onClose}>Cancel</button>
+    </div>
+  );
+}
+
+function PhotoPlanogramImportModal({ products, fixtures, productSchema, settings, onClose, onImport }) {
+  const [phase, setPhase] = useState("setup"); // setup | reading | draft
+  const [files, setFiles] = useState([]); // [{ id, name, kind: "image"|"pdf", dataUrl, sectionCount }]
+  const [form, setForm] = useState({ name: "", category: "", sectionWidthIn: 48, heightIn: 72, depthIn: 20, shelfFixtureId: "" });
+  const [progress, setProgress] = useState(null);
+  const [error, setError] = useState("");
+  const [draft, setDraft] = useState(null);
+  const [warnings, setWarnings] = useState([]);
+  const [picking, setPicking] = useState(null); // item id
+  const inputRef = useRef(null);
+  const shelves = React.useMemo(() => fixtures.filter((f) => f.type === "Shelf"), [fixtures]);
+  const upcOf = (prod) => getAttrByLabel(prod, productSchema, ["upc"]);
+  const productById = React.useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
+  const shelfFixture = shelves.find((f) => f.id === form.shelfFixtureId) || shelves.find((f) => Math.abs((f.dims?.w || 0) - Number(form.sectionWidthIn)) < 0.5) || shelves[0];
+  const setF = (patch) => setForm((f) => ({ ...f, ...patch }));
+
+  const addFiles = async (list) => {
+    setError("");
+    const next = [];
+    for (const f of Array.from(list || [])) {
+      const isPdf = f.type === "application/pdf" || /\.pdf$/i.test(f.name);
+      if (!isPdf && !/^image\/(jpeg|png|webp)$/.test(f.type)) { setError(`${f.name}: use a JPEG, PNG, WebP or PDF file.`); continue; }
+      if (isPdf && f.size > 10 * 1024 * 1024) { setError(`${f.name} is larger than 10 MB. Export fewer pages.`); continue; }
+      const dataUrl = await readFileAsDataUrl(f);
+      next.push({ id: uid("pf"), name: f.name, kind: isPdf ? "pdf" : "image", dataUrl, sectionCount: "" });
+    }
+    setFiles((prev) => [...prev, ...next]);
+    if (inputRef.current) inputRef.current.value = "";
+  };
+  const moveFile = (i, d) => setFiles((prev) => { const a = prev.slice(); const j = i + d; if (j < 0 || j >= a.length) return a; [a[i], a[j]] = [a[j], a[i]]; return a; });
+
+  const run = async () => {
+    setPhase("reading"); setError("");
+    const reads = [];
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      setProgress({ current: i + 1, total: files.length, name: f.name });
+      try {
+        const body = f.kind === "pdf" ? { pdfData: f.dataUrl } : { imageData: await downscaleImage(f.dataUrl, 2000, 0.88) };
+        if (Number(f.sectionCount) >= 1) body.sectionCount = Math.round(Number(f.sectionCount));
+        const data = await invokeEdgeFunction("planogram-from-photo", body);
+        reads.push({ label: f.name, read: data.read });
+      } catch (e) {
+        reads.push({ label: f.name, read: { quality: { usable: false, reason: e.message }, sections: [] } });
+      }
+    }
+    const built = buildDraft({ reads, products, upcOf, newId: uid });
+    setProgress(null);
+    if (built.sections.length === 0) { setError(built.warnings.join(" ") || "Nothing could be read from those files."); setPhase("setup"); return; }
+    setDraft(built); setWarnings(built.warnings); setPhase("draft");
+  };
+
+  const mapItems = (secId, shelfId, fn) => setDraft((d) => ({ ...d, sections: d.sections.map((s) => (s.id !== secId ? s : { ...s, shelves: s.shelves.map((sh) => (sh.id !== shelfId ? sh : { ...sh, items: fn(sh.items) })) })) }));
+  const setItem = (secId, shelfId, itemId, patch) => mapItems(secId, shelfId, (items) => items.map((i) => (i.id === itemId ? { ...i, ...patch } : i)));
+  const removeItem = (secId, shelfId, itemId) => mapItems(secId, shelfId, (items) => items.filter((i) => i.id !== itemId));
+  const moveItem = (secId, shelfId, itemId, d) => mapItems(secId, shelfId, (items) => { const a = items.slice(); const i = a.findIndex((x) => x.id === itemId), j = i + d; if (i < 0 || j < 0 || j >= a.length) return a; [a[i], a[j]] = [a[j], a[i]]; return a; });
+  const addItem = (secId, shelfId) => mapItems(secId, shelfId, (items) => [...items, { id: uid("dit"), readName: "", readUpc: "", facings: 1, confidence: 1, productId: null, how: null, score: 0, candidates: [] }]);
+
+  const stats = draft ? draftStats(draft) : null;
+  const create = () => {
+    const opts = { ...form, shelfFixture, placeholderDims: settings?.placeholderDims };
+    const r = buildPlanogramFromDraft({ draft, products, opts, newId: uid });
+    onImport({ planograms: [r.planogram], newProducts: r.placeholder ? [r.placeholder] : [], newFixtures: [], schemaPatch: [] });
+  };
+  const thumbFor = (source) => files.find((f) => f.name === source && f.kind === "image")?.dataUrl;
+
+  return (
+    <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center z-50 p-4">
+      <div className="bg-white rounded-lg border border-slate-200 shadow-xl w-full max-w-5xl max-h-[90vh] overflow-y-auto p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <h3 className="font-bold text-slate-800">Create a planogram from photos or a PDF</h3>
+          <button onClick={onClose} className="text-slate-400 hover:text-slate-600"><X size={18} /></button>
+        </div>
+
+        {phase === "setup" && (
+          <div className="space-y-3">
+            <p className="text-sm text-slate-500">Upload photos (straight on, whole section, top shelf to bottom) and/or a planogram PDF, in left-to-right order. The AI reads the shelves and items; you review the draft before anything is created. Items must be in your Product Library to be matched. Anything it can't match becomes a <span className="font-semibold">?</span> box.</p>
+            <input ref={inputRef} type="file" accept="image/jpeg,image/png,image/webp,application/pdf,.pdf" multiple className="hidden" onChange={(e) => addFiles(e.target.files)} />
+            <button className={btnGhost} onClick={() => inputRef.current?.click()}><Upload size={14} /> Add photos or PDF</button>
+            {files.length > 0 && (
+              <ul className="divide-y divide-slate-100 border border-slate-200 rounded">
+                {files.map((f, i) => (
+                  <li key={f.id} className="flex items-center gap-2 px-2 py-1.5 text-xs">
+                    <span className="w-5 text-slate-400">{i + 1}</span>
+                    {f.kind === "image" ? <img src={f.dataUrl} alt="" className="w-10 h-10 object-cover rounded border border-slate-200" /> : <span className="w-10 h-10 rounded border border-slate-200 flex items-center justify-center text-[10px] font-bold text-slate-500">PDF</span>}
+                    <span className="flex-1 truncate text-slate-700">{f.name}</span>
+                    <label className="flex items-center gap-1 text-slate-500">Sections shown <input type="number" min="1" max="12" className={inputCls + " w-14 py-0.5 text-xs"} placeholder="auto" value={f.sectionCount} onChange={(e) => setFiles((p) => p.map((x) => (x.id === f.id ? { ...x, sectionCount: e.target.value } : x)))} /></label>
+                    <button className="text-slate-400 hover:text-slate-700" onClick={() => moveFile(i, -1)} title="Move earlier"><ChevronUp size={14} /></button>
+                    <button className="text-slate-400 hover:text-slate-700" onClick={() => moveFile(i, 1)} title="Move later"><ChevronDown size={14} /></button>
+                    <button className="text-slate-400 hover:text-red-600" onClick={() => setFiles((p) => p.filter((x) => x.id !== f.id))}><X size={14} /></button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+              <div className="col-span-2 md:col-span-1"><label className={labelCls}>Planogram name</label><input className={inputCls} value={form.name} onChange={(e) => setF({ name: e.target.value })} placeholder="e.g. Competitor Bath Tissue 16FT" /></div>
+              <div><label className={labelCls}>Category</label><input className={inputCls} value={form.category} onChange={(e) => setF({ category: e.target.value })} /></div>
+              <div><label className={labelCls}>Shelf fixture</label>
+                <select className={inputCls} value={shelfFixture?.id || ""} onChange={(e) => setF({ shelfFixtureId: e.target.value })}>
+                  {shelves.length === 0 && <option value="">No shelf fixtures in the library</option>}
+                  {shelves.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
+                </select></div>
+              <div><label className={labelCls}>Section width (in)</label><input type="number" min="12" className={inputCls} value={form.sectionWidthIn} onChange={(e) => setF({ sectionWidthIn: e.target.value })} /></div>
+              <div><label className={labelCls}>Height (in)</label><input type="number" min="12" className={inputCls} value={form.heightIn} onChange={(e) => setF({ heightIn: e.target.value })} /></div>
+              <div><label className={labelCls}>Depth (in)</label><input type="number" min="4" className={inputCls} value={form.depthIn} onChange={(e) => setF({ depthIn: e.target.value })} /></div>
+            </div>
+            {error && <div className="text-xs bg-red-50 border border-red-200 text-red-700 rounded px-3 py-2">{error}</div>}
+            <div className="flex justify-end gap-2">
+              <button className={btnGhost} onClick={onClose}>Cancel</button>
+              <button className={btnPrimary} disabled={files.length === 0 || !form.name.trim()} onClick={run}>Read {files.length || ""} file{files.length === 1 ? "" : "s"}</button>
+            </div>
+          </div>
+        )}
+
+        {phase === "reading" && <p className="text-sm text-slate-600 py-8 text-center">Reading {progress ? `${progress.name} (${progress.current} of ${progress.total})` : "…"} This can take up to a minute for each file.</p>}
+
+        {phase === "draft" && draft && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <span className="font-semibold text-slate-700">Draft: {draft.sections.length} section{draft.sections.length === 1 ? "" : "s"}, {stats.items} items</span>
+              <span className="text-emerald-700">{stats.matched} matched</span>
+              <span className={stats.unknown ? "text-amber-700 font-semibold" : "text-slate-400"}>{stats.unknown} unknown (will be ? boxes)</span>
+              {stats.lowConfidence > 0 && <span className="text-slate-500">{stats.lowConfidence} worth a second look</span>}
+            </div>
+            {warnings.length > 0 && <ul className="text-xs bg-amber-50 border border-amber-200 text-amber-800 rounded px-3 py-2 list-disc pl-5">{warnings.map((w, i) => <li key={i}>{w}</li>)}</ul>}
+            {draft.sections.map((sec) => (
+              <div key={sec.id} className="border border-slate-200 rounded-lg">
+                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 text-sm font-semibold text-slate-700">{sec.name}</div>
+                <div className="flex gap-3 p-3 flex-wrap md:flex-nowrap">
+                  {thumbFor(sec.source) && <img src={thumbFor(sec.source)} alt="" className="w-48 max-h-72 object-contain bg-slate-50 rounded border border-slate-200 shrink-0" />}
+                  <div className="flex-1 min-w-0 space-y-3">
+                    {sec.shelves.map((sh, si) => (
+                      <div key={sh.id}>
+                        <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-1">Shelf {si + 1} from the top</div>
+                        <ul className="space-y-1">
+                          {sh.items.map((it) => {
+                            const prod = it.productId ? productById.get(it.productId) : null;
+                            return (
+                              <li key={it.id} className={`border rounded px-2 py-1 text-xs ${prod ? "border-slate-200" : "border-amber-300 bg-amber-50"}`}>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className={`w-6 h-6 rounded flex items-center justify-center font-bold shrink-0 ${prod ? "bg-emerald-100 text-emerald-700" : "bg-amber-200 text-amber-800"}`}>{prod ? "✓" : "?"}</span>
+                                  <span className="flex-1 min-w-[10rem]"><span className="text-slate-400">Read: </span>{it.readName || <i className="text-slate-400">unreadable</i>}{it.readUpc && <span className="text-slate-400"> · {it.readUpc}</span>}{it.confidence < 0.6 && <span className="text-amber-700"> · unsure</span>}</span>
+                                  <select className={inputCls + " py-0.5 text-xs w-56"} value={it.productId || ""} onChange={(e) => (e.target.value === "__search" ? setPicking(it.id) : setItem(sec.id, sh.id, it.id, { productId: e.target.value || null, how: "manual" }))}>
+                                    <option value="">? Unknown item</option>
+                                    {prod && <option value={prod.id}>{prod.name}</option>}
+                                    {it.candidates.filter((c) => c.productId !== it.productId).map((c) => <option key={c.productId} value={c.productId}>Maybe: {productById.get(c.productId)?.name}</option>)}
+                                    <option value="__search">Search the library…</option>
+                                  </select>
+                                  <label className="flex items-center gap-1 text-slate-500">Facings <input type="number" min="1" max="30" className={inputCls + " w-14 py-0.5 text-xs"} value={it.facings} onChange={(e) => setItem(sec.id, sh.id, it.id, { facings: Math.max(1, Math.round(Number(e.target.value) || 1)) })} /></label>
+                                  <button className="text-slate-400 hover:text-slate-700" title="Move left" onClick={() => moveItem(sec.id, sh.id, it.id, -1)}><ChevronLeft size={14} /></button>
+                                  <button className="text-slate-400 hover:text-slate-700" title="Move right" onClick={() => moveItem(sec.id, sh.id, it.id, 1)}><ChevronRight size={14} /></button>
+                                  <button className="text-slate-400 hover:text-red-600" title="Remove" onClick={() => removeItem(sec.id, sh.id, it.id)}><X size={14} /></button>
+                                </div>
+                                {picking === it.id && <DraftProductPicker products={products} upcOf={upcOf} onPick={(pid) => { setItem(sec.id, sh.id, it.id, { productId: pid, how: "manual" }); setPicking(null); }} onClose={() => setPicking(null)} />}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                        <button className="text-[11px] text-slate-500 hover:underline mt-1" onClick={() => addItem(sec.id, sh.id)}>+ Add an item to this shelf</button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ))}
+            <p className="text-xs text-slate-400">Creating the planogram makes a Work-in-Progress draft. Item widths and shelf spacing come from your Product Library dimensions, not from the photo, and depth, stacking and caps start at 1. Unknown items become <span className="font-semibold">?</span> boxes (excluded from sales and space analysis) that you can swap for a real product in the editor.</p>
+            <div className="flex justify-between gap-2">
+              <button className={btnGhost} onClick={() => { setPhase("setup"); setDraft(null); }}>Back</button>
+              <div className="flex gap-2"><button className={btnGhost} onClick={onClose}>Cancel</button><button className={btnPrimary} onClick={create}>Create planogram</button></div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ProSpaceImportModal({ products, fixtures, productSchema, onClose, onImport }) {
   const [phase, setPhase] = useState("pick"); // pick | reading | error | preview
   const [error, setError] = useState("");
@@ -5420,9 +5644,10 @@ function CategoryFilter({ planograms, selected, onChange }) {
   );
 }
 
-function PlanogramList({ planograms, stores, products, fixtures, productSchema, planogramSchema, onCreate, onOpen, onDelete, onUpdate, onAssignStores, onCreateVersion, onCreateVersions, onImportProSpace, onDraftResetBulk, draftingReset, proposals, profileNames, currentUserId, onOpenProposal }) {
+function PlanogramList({ planograms, stores, products, fixtures, productSchema, planogramSchema, onCreate, onOpen, onDelete, onUpdate, onAssignStores, onCreateVersion, onCreateVersions, onImportProSpace, photoPlanogramSettings, onDraftResetBulk, draftingReset, proposals, profileNames, currentUserId, onOpenProposal }) {
   const [creating, setCreating] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [importingPhotos, setImportingPhotos] = useState(false);
   const [bulkLookbackWeeks, setBulkLookbackWeeks] = useState(13);
   const [query, setQuery] = useState("");
   // Category filter: any number of categories (empty = all). Remembered per browser.
@@ -5543,6 +5768,7 @@ function PlanogramList({ planograms, stores, products, fixtures, productSchema, 
           </div>
           {planograms.length > 0 && <ColumnMenu columns={columns} visible={visibleColumns} onToggle={toggleColumn} label={viewMode === "list" ? "Columns" : "Card fields"} />}
           <button className={btnGhost} onClick={() => setImporting(true)}><Upload size={14} /> Import .psa file</button>
+          <button className={btnGhost} onClick={() => setImportingPhotos(true)}><ImageIcon size={14} /> Create from photos or PDF</button>
           <button className={btnPrimary} onClick={() => setCreating(true)}><Plus size={14} /> New Planogram</button>
         </div>
       </div>
@@ -5554,6 +5780,17 @@ function PlanogramList({ planograms, stores, products, fixtures, productSchema, 
           productSchema={productSchema}
           onClose={() => setImporting(false)}
           onImport={(payload) => { onImportProSpace(payload); setImporting(false); }}
+        />
+      )}
+
+      {importingPhotos && (
+        <PhotoPlanogramImportModal
+          products={products}
+          fixtures={fixtures}
+          productSchema={productSchema}
+          settings={photoPlanogramSettings}
+          onClose={() => setImportingPhotos(false)}
+          onImport={(payload) => { onImportProSpace(payload); setImportingPhotos(false); }}
         />
       )}
 
@@ -6725,7 +6962,7 @@ function ProductBox({ box, scale, selected, groupSelected, onSelect, metrics, sc
           height: naturalHpx,
           pointerEvents: "auto",
           transform: `translate(-50%, -50%) rotate(${rotation}deg)`,
-          background: img ? "#fff" : hasHighlight ? highlightColor : hashColor(product.name),
+          background: img ? "#fff" : product.isPlaceholder ? "#fef3c7" : hasHighlight ? highlightColor : hashColor(product.name),
           ...(hasHighlight && !selected && !showOverflowBorder ? { borderColor: highlightColor, borderWidth: 2 } : {}),
         }}
       >
@@ -7745,6 +7982,7 @@ function AddFixturePopover({ fixtures, onAdd, onClose, sectionName }) {
 
 function PlacementInspector({ placement, product, metrics, capFocus, onSelectBase, weeks, onChange, onRemove, onClose, isPegboard, pegboardHeightIn, products, clearanceIn, shelfDepthIn, dosTargetDays }) {
   const [capQuery, setCapQuery] = useState("");
+  const [swapQuery, setSwapQuery] = useState(""); // replacing a ? box with a real product
   const stack = product ? getStackDims(product, placement, products || []) : null;
   const clearance = isPegboard ? Infinity : clearanceIn;
   // a change that makes the stack taller than the shelf above allows is refused (the editor also
@@ -7803,6 +8041,22 @@ function PlacementInspector({ placement, product, metrics, capFocus, onSelectBas
             </div>
           ) : <div className="text-slate-400 italic">No performance data loaded for the cap product.</div>}
           <button className="text-amber-700 hover:underline" onClick={onSelectBase}>Select the base product ({product?.name || "base"}) instead</button>
+        </div>
+      )}
+
+      {product?.isPlaceholder && (
+        <div className="bg-amber-50 border border-amber-200 rounded-md p-2.5 text-xs space-y-1.5">
+          <div className="font-semibold text-amber-800">Unknown item (?)</div>
+          {placement.unknownNote && <div className="text-slate-600">From the photo: {placement.unknownNote}</div>}
+          <input className={inputCls + " py-1 text-xs"} placeholder="Replace with a product from the library…" value={swapQuery} onChange={(e) => setSwapQuery(e.target.value)} />
+          {swapQuery.trim() && (
+            <div className="max-h-36 overflow-y-auto bg-white border border-slate-200 rounded">
+              {(products || []).filter((p) => !p.isPlaceholder && p.name.toLowerCase().includes(swapQuery.trim().toLowerCase())).slice(0, 8).map((p) => (
+                <button key={p.id} className="block w-full text-left px-2 py-1 hover:bg-amber-50" onClick={() => { onChange({ ...placement, productId: p.id, unknownNote: undefined }); setSwapQuery(""); }}>{p.name}</button>
+              ))}
+            </div>
+          )}
+          <div className="text-[11px] text-slate-400">The new product keeps this spot and its facings. If it is wider than the ? box, check the shelf for overflow.</div>
         </div>
       )}
 
@@ -8120,7 +8374,7 @@ function scrollWithin(box, el) {
 function ProductLibraryPanel({ products, schema, selectedId, placedCounts, onSelect, onOpenSummary }) {
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState(false);
-  const filtered = products.filter((p) => p.name.toLowerCase().includes(query.toLowerCase()));
+  const filtered = products.filter((p) => !p.isPlaceholder && p.name.toLowerCase().includes(query.toLowerCase()));
   const thumbRefs = useRef({});
   const rowRefs = useRef({});
 
@@ -14752,6 +15006,7 @@ function AppContent({ session }) {
   const [eventTypes, setEventTypes] = useState(DEFAULT_EVENT_TYPES); // customizable event type list
   const [taskTypes, setTaskTypes] = useState(DEFAULT_TASK_TYPES); // customizable Store Assistant task type list
   const [resetThresholds, setResetThresholds] = useState([]); // [{category, low, high}] — Reset Drafting Agent's Sales/Space Index bounds, per planogram category
+  const [photoPlanogramSettings, setPhotoPlanogramSettings] = useState({ placeholderDims: { ...DEFAULT_PLACEHOLDER_DIMS } }); // size of the "?" box that stands in for an unknown item
   const [complianceSettings, setComplianceSettings] = useState(() => mergeComplianceSettings(null)); // photo compliance weights, pass marks, task timing (see supabase/functions/_shared/compliance.js)
   const [laborSettings, setLaborSettings] = useState(() => mergeLaborSettings(null)); // reset labor standards, weekly capacity and labor pools (see src/lib/labor.js)
   const [dosTargets, setDosTargets] = useState([]); // [{category, days}] — days of supply the shelf should hold, per planogram Category (no row = no check)
@@ -14789,7 +15044,7 @@ function AppContent({ session }) {
 
     (async () => {
       try {
-        const [pSchema, fSchema, pogSchema, storeSch, pkField, imgRepo, upcLk, capWarn, prods, fixs, pogs, perf, strs, savedMode, savedStoreId, savedEvents, savedEventTypes, savedTaskTypes, savedResetThresholds, savedDosTargets, savedLabor, savedCompliance] = await Promise.all([
+        const [pSchema, fSchema, pogSchema, storeSch, pkField, imgRepo, upcLk, capWarn, prods, fixs, pogs, perf, strs, savedMode, savedStoreId, savedEvents, savedEventTypes, savedTaskTypes, savedResetThresholds, savedDosTargets, savedLabor, savedCompliance, savedPhotoPlano] = await Promise.all([
           safeGet("schema:product"),
           safeGet("schema:fixture"),
           safeGet("schema:planogram"),
@@ -14812,6 +15067,7 @@ function AppContent({ session }) {
           safeGet("schema:dosTargets"),
           safeGet("schema:laborSettings"),
           safeGet("schema:complianceSettings"),
+          safeGet("schema:photoPlanogram"),
         ]);
         if (settled) return; // the timeout already fired and the app moved on — don't clobber state after the fact
         if (pSchema) setProductSchema(JSON.parse(pSchema));
@@ -14832,6 +15088,7 @@ function AppContent({ session }) {
         if (savedDosTargets) setDosTargets(JSON.parse(savedDosTargets));
         if (savedLabor) setLaborSettings(mergeLaborSettings(JSON.parse(savedLabor)));
         if (savedCompliance) setComplianceSettings(mergeComplianceSettings(JSON.parse(savedCompliance)));
+        if (savedPhotoPlano) { try { const v = JSON.parse(savedPhotoPlano); setPhotoPlanogramSettings({ placeholderDims: { ...DEFAULT_PLACEHOLDER_DIMS, ...(v.placeholderDims || {}) } }); } catch { /* keep defaults */ } }
         setProducts(prods);
         setFixtures(fixs);
         setPlanograms(pogs);
@@ -15022,6 +15279,10 @@ function AppContent({ session }) {
   const updateDosTargets = (next) => {
     setDosTargets(next);
     safeSet("schema:dosTargets", JSON.stringify(next));
+  };
+  const updatePhotoPlanogramSettings = (next) => {
+    setPhotoPlanogramSettings(next);
+    safeSet("schema:photoPlanogram", JSON.stringify(next));
   };
   const updateComplianceSettings = (next) => {
     const merged = mergeComplianceSettings(next);
@@ -15705,6 +15966,7 @@ function AppContent({ session }) {
             onCreateVersion={(source) => { const v = createPlanogramVersion(source); setActivePlanogramId(v.id); }}
             onCreateVersions={createPlanogramVersionsBulk}
             onImportProSpace={importProSpaceResults}
+            photoPlanogramSettings={photoPlanogramSettings}
             onDraftResetBulk={draftResetForPlanogramsBulk}
             draftingReset={draftingReset}
             proposals={proposals}
@@ -15993,6 +16255,17 @@ function AppContent({ session }) {
               <h3 className="text-sm font-semibold text-slate-800 mb-1 flex items-center gap-1.5"><Eye size={15} className="text-amber-500" /> Photo Compliance</h3>
               <p className="text-xs text-slate-500 mb-3">How store photos of planogram sections are scored, and when a store passes.</p>
               <ComplianceSettingsPanel settings={complianceSettings} onChange={updateComplianceSettings} planograms={planograms} />
+            </div>
+
+            <div className="bg-white rounded-lg border border-slate-200 p-4 mt-6">
+              <h3 className="text-sm font-semibold text-slate-800 mb-1 flex items-center gap-1.5"><ImageIcon size={15} className="text-amber-500" /> Planograms from Photos</h3>
+              <p className="text-xs text-slate-500 mb-3">Size of the <span className="font-semibold">?</span> box that stands in for an item that couldn't be matched to the Product Library (inches).</p>
+              <div className="flex items-center gap-3 text-xs text-slate-600">
+                {[["w", "Width"], ["h", "Height"], ["d", "Depth"]].map(([k, l]) => (
+                  <label key={k} className="flex items-center gap-1.5">{l}<input type="number" min="1" step="0.5" className={inputCls + " w-20 py-1"} value={photoPlanogramSettings.placeholderDims[k]} onChange={(e) => updatePhotoPlanogramSettings({ placeholderDims: { ...photoPlanogramSettings.placeholderDims, [k]: Math.max(0.5, Number(e.target.value) || 1) } })} /></label>
+                ))}
+              </div>
+              <p className="text-[11px] text-slate-400 mt-1.5">Applies to planograms created from now on. Existing <span className="font-semibold">?</span> boxes keep their size.</p>
             </div>
           </div>
         )}

@@ -38,6 +38,7 @@ export function buildStoreOrderList({ storeId, planograms, products, statusOf, p
     productUnitsOnPlanogram(pg).forEach((units, productId) => {
       if (had.has(productId)) return;
       const product = productById.get(productId);
+      if (product?.isPlaceholder) return; // a "?" box from a photo import is not an item to order
       const cp = Math.round(Number(product?.casePack) || 0);
       lines.push({
         productId, name: product?.name || "Unknown product", product, units,

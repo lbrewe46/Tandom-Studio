@@ -500,6 +500,14 @@ values ('compliance-agent', 'Photo Compliance Agent',
         array['store_photo'])
 on conflict (id) do nothing;
 
+-- Create-a-planogram-from-photos agent: reads a photo or PDF of a shelf set into shelves and items. It writes nothing itself;
+-- the app builds the Work-in-Progress planogram after a person reviews the draft.
+insert into agents (id, name, description, allowed_target_types)
+values ('photo-planogram-agent', 'Photo Planogram Agent',
+        'Reads a photo or PDF of a shelf set into sections, shelves and items so a draft planogram can be built from it.',
+        array['planogram'])
+on conflict (id) do nothing;
+
 -- One row per measured planogram version; re-measuring replaces it.
 create table if not exists reset_impacts (
   planogram_id text primary key,              -- the Live version that was measured

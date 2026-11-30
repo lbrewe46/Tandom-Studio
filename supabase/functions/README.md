@@ -8,6 +8,7 @@
 | `reset-impact` | Reset Impact Agent: compares weekly sales before/after a Live version (Historical version = baseline) per store, against similar stores that did not reset, and saves one result per planogram in `reset_impacts` | `admin`, `category_manager` |
 | `execution-followup` | Execution Follow-up Agent: finds stores past due or stuck in Partially Completed; `apply: false` previews, `apply: true` adds reminder tasks, records escalations and closes finished ones | `admin`, `category_manager` |
 | `compliance-check` | Photo Compliance Agent: compares a store's photo of one planogram section with the planogram (one AI call per photo) and returns per-position findings with confidence; writes nothing | `admin`, `category_manager`, `regional_manager`, `store_associate` (own store / own regions) |
+| `planogram-from-photo` | Photo Planogram Agent: reads a photo or PDF (up to 20 pages / ~10 MB) of a shelf set into sections, shelves and items; writes nothing | `admin`, `category_manager` |
 
 The browser sends only planogram ids and a lookback window. Thresholds, Core / Must-Carry
 protection, scoring and all performance data are read here with the service-role key.
@@ -32,6 +33,7 @@ protection, scoring and all performance data are read here with the service-role
    supabase functions deploy reset-impact
    supabase functions deploy execution-followup
    supabase functions deploy compliance-check
+   supabase functions deploy planogram-from-photo
    supabase secrets set ANTHROPIC_API_KEY=...   # Ask Tandom only
    ```
 
@@ -111,3 +113,7 @@ Both are deterministic (no model call, no API key). Run the latest `supabase/sch
 ## Photo compliance
 
 `compliance-check` needs the same `ANTHROPIC_API_KEY` secret as Ask Tandom (optional `COMPLIANCE_MODEL`, default `claude-sonnet-5-5`) and the latest `schema.sql`, which registers `compliance-agent` (`update agents set enabled = false where id = 'compliance-agent'` switches it off). Each photo is one model call. Scoring, thresholds, tasks and roll-ups live in `_shared/compliance.js` and run in the app, so changing weights or pass marks re-scores existing photos without another AI call. Tests: `scripts/test-compliance.mjs`, `scripts/test-compliance-check.mjs`.
+
+## Create a planogram from photos or a PDF
+
+`planogram-from-photo` uses the same `ANTHROPIC_API_KEY` (optional `PHOTO_PLANOGRAM_MODEL`) and the latest `schema.sql` (registers `photo-planogram-agent`). The app sends each photo or PDF, gets back sections, shelves and items, matches items to the Product Library, and shows a draft screen. Only when a person clicks Create does a Work-in-Progress planogram get built (`_shared/photo-planogram.js`); unmatched items become "?" boxes. Tests: `scripts/test-photo-planogram.mjs`, `scripts/test-photo-planogram-handler.mjs`.

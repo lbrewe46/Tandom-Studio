@@ -141,7 +141,7 @@ export function buildContext(data, params) {
   pogs.forEach(({ planogram, storeIds }) => {
     (planogram.sections || []).forEach((sec) => (sec.fixtures || []).forEach((fx) => (fx.placements || []).forEach((pl) => {
       const prod = productsById[pl.productId];
-      if (!prod) return;
+      if (!prod || prod.isPlaceholder) return;
       if (!carry.has(prod.id)) { carry.set(prod.id, new Set()); spaceWeighted.set(prod.id, 0); onPlanograms.set(prod.id, new Set()); }
       storeIds.forEach((sid) => carry.get(prod.id).add(sid));
       spaceWeighted.set(prod.id, spaceWeighted.get(prod.id) + getPlacementSpaceIn(prod, pl) * storeIds.length);

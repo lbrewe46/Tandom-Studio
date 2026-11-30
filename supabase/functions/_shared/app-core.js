@@ -378,6 +378,18 @@ const HELP_SECTIONS = [
     ],
   },
   {
+    id: "planogramFromPhoto",
+    title: "Create a Planogram from Photos or a PDF",
+    blocks: [
+      { type: "p", text: "In **Planograms**, **Create from photos or PDF** rebuilds a shelf set you don't have a file for, so you can analyse it. Upload photos and/or a planogram PDF in left-to-right order (PDFs up to 20 pages and about 10 MB), enter the name, section width, height and the shelf fixture, then let the AI read them." },
+      { type: "ul", items: [
+        "**Draft screen first:** each shelf, from the top, lists the items the AI found, left to right, with facings. Items are matched to your **Product Library** by UPC, then by name. Change a match, search the library, fix facings, reorder, remove or add items. Nothing is created until you click **Create planogram**.",
+        "**? boxes:** items that can't be matched stay as a **?** box in their place (size set in Settings → Planograms from Photos). Add the missing product to the library and swap the **?** for it in the editor. **?** boxes are left out of sales, space and order analysis.",
+        "**What's built:** a Work-in-Progress planogram. Item widths and shelf spacing come from Product Library dimensions, not the photo, and depth, stacking and caps start at 1. Photos taken straight on, in good light, give the best results; a PDF with a product list is usually more accurate than a photo.",
+      ] },
+    ],
+  },
+  {
     id: "photoCompliance",
     title: "Photo Compliance",
     blocks: [

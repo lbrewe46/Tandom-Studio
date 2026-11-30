@@ -36,6 +36,7 @@ jobs:
       - run: supabase functions deploy reset-impact --project-ref "$SUPABASE_PROJECT_ID"
       - run: supabase functions deploy execution-followup --project-ref "$SUPABASE_PROJECT_ID"
       - run: supabase functions deploy compliance-check --project-ref "$SUPABASE_PROJECT_ID"
+      - run: supabase functions deploy planogram-from-photo --project-ref "$SUPABASE_PROJECT_ID"
       - run: supabase functions deploy manage-users --project-ref "$SUPABASE_PROJECT_ID"
       - run: supabase functions deploy fetch-sheet --project-ref "$SUPABASE_PROJECT_ID"
       - run: supabase functions deploy draft-assortment --project-ref "$SUPABASE_PROJECT_ID"

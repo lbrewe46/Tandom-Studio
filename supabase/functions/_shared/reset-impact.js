@@ -40,7 +40,7 @@ export function linearFeetOf(planogram, productsById) {
   let inches = 0;
   (planogram?.sections || []).forEach((s) => (s.fixtures || []).forEach((fx) => (fx.placements || []).forEach((pl) => {
     const product = productsById[pl.productId];
-    if (product) inches += getPlacementSpaceIn(product, pl);
+    if (product && !product.isPlaceholder) inches += getPlacementSpaceIn(product, pl);
   })));
   return inches / 12;
 }

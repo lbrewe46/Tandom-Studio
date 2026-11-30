@@ -44,6 +44,7 @@ export function expectedPositions(planogram, sectionIndex, products, upcOf) {
   shelves.forEach((fx, si) => {
     (fx.placements || []).filter((p) => p.productId).forEach((pl, pi) => {
       const prod = productById.get(pl.productId);
+      if (prod?.isPlaceholder) return; // a "?" box can't be checked; its place number is kept so the others still line up
       out.push({
         ref: `s${si + 1}p${pi + 1}`, shelf: si + 1, position: pi + 1, productId: pl.productId,
         name: prod?.name || "Unknown product", upc: (upcOf && prod ? upcOf(prod) : "") || prod?.upc || prod?.sku || "",
