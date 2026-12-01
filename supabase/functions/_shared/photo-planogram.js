@@ -48,8 +48,9 @@ export const AUTO_MATCH = 0.75, CANDIDATE_MIN = 0.4;
 export function matchItem(item, products, upcOf) {
   const lib = (products || []).filter((p) => !isPlaceholderProduct(p));
   const want = normUpc(item.upc);
-  if (want.length >= 6) {
-    const hit = lib.find((p) => normUpc(upcOf ? upcOf(p) : p.upc) === want);
+  if (want.length >= 5) {
+    // a printed number may be the UPC or the retailer's item number (kept in the product's SKU)
+    const hit = lib.find((p) => normUpc(upcOf ? upcOf(p) : p.upc) === want) || lib.find((p) => normUpc(p.sku) === want);
     if (hit) return { productId: hit.id, how: "upc", score: 1, candidates: [] };
   }
   const label = [item.brand, item.name].filter(Boolean).join(" ") || item.text;

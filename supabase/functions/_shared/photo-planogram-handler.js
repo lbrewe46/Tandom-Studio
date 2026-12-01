@@ -40,7 +40,7 @@ export function buildPrompt({ isPdf, sectionCount, shelfCount }) {
     "",
     "Answer ONLY with JSON in this shape:",
     '{"photo":{"usable":true|false,"reason":"why not, if unusable"},',
-    ' "sections":[{"name":"Section 1","shelves":[{"items":[{"name":"product name","brand":"brand","upc":"digits or empty","text":"any readable text if the name is unclear","facings":number,"confidence":0-1}]}]}],',
+    ' "sections":[{"name":"Section 1","shelves":[{"items":[{"name":"product name","brand":"brand","upc":"the UPC, item number or SKU digits printed with the item, or empty","text":"any readable text if the name is unclear","facings":number,"confidence":0-1}]}]}],',
     ' "notes":"anything important, e.g. a shelf cut off"}',
     "",
     "Rules:",

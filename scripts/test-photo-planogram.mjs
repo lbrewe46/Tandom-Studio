@@ -26,6 +26,11 @@ test("UPC matches regardless of leading zeros; names match on shared words", () 
   const m = matchItem({ brand: "Charmin", name: "Ultra Soft Bath Tissue" }, products);
   assert.equal(m.productId, "A"); assert.equal(m.how, "name");
 });
+test("a printed item number matches the product SKU", () => {
+  const lib = [{ id: "H", name: "Halls Cough Drop Honey Lemon", sku: "205076", dims: { w: 2, h: 3, d: 2 } }];
+  const m = matchItem({ upc: "205076", name: "totally different words" }, lib);
+  assert.equal(m.productId, "H"); assert.equal(m.how, "upc");
+});
 test("a weak name match is a candidate, not a match, and nothing similar stays unknown", () => {
   const m = matchItem({ name: "Soft Bath Tissue Mega Roll" }, products);
   assert.equal(m.productId, null); assert.ok(m.candidates.length >= 1);
