@@ -26,7 +26,9 @@ export async function authenticate(req, db, allowedRoles, roleDeniedMessage) {
   const { data: userData, error: userErr } = await db.auth.getUser(token);
   if (userErr || !userData?.user) return { response: json(401, { error: "Invalid or expired session" }) };
 
-  const { data: profile } = await db.from("profiles").select("role, store_id, regions").eq("id", userData.user.id).maybeSingle();
+  let { data: profile, error: profErr } = await db.from("profiles").select("role, store_id, regions, deactivated_at").eq("id", userData.user.id).maybeSingle();
+  if (profErr) ({ data: profile } = await db.from("profiles").select("role, store_id, regions").eq("id", userData.user.id).maybeSingle()); // database not yet updated with deactivated_at
+  if (profile?.deactivated_at) return { response: json(403, { error: "This account has been deactivated. Ask an administrator." }) };
   if (!profile || !allowedRoles.includes(profile.role)) return { response: json(403, { error: roleDeniedMessage }) };
   return { user: userData.user, role: profile.role, profile };
 }

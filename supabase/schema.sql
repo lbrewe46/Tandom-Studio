@@ -188,6 +188,9 @@ end $$;
 -- row directly (Supabase Studio's Table Editor, or a one-off SQL update).
 
 alter table profiles add column if not exists role text not null default 'store_associate';
+-- A deactivated user keeps their account and place in the list but has no access: current_user_role() returns null for them,
+-- so every role-based rule fails, and the manage-users function also bans their sign-in.
+alter table profiles add column if not exists deactivated_at timestamptz;
 
 do $$
 begin
@@ -208,7 +211,7 @@ stable
 security definer
 set search_path = public
 as $$
-  select role from profiles where id = auth.uid()
+  select role from profiles where id = auth.uid() and deactivated_at is null
 $$;
 
 -- An Admin may update any profile (to promote/demote a role); a user may still update their
@@ -593,7 +596,7 @@ as $$
     when 'regional_manager' then coalesce((select array_agg(s.id) from stores s where s.data->>'region' = any(p.regions)), '{}'::text[])
     else null
   end
-  from profiles p where p.id = auth.uid()
+  from profiles p where p.id = auth.uid() and p.deactivated_at is null
 $$;
 
 create or replace function is_store_scoped_user()
@@ -603,7 +606,7 @@ stable
 security definer
 set search_path = public
 as $$
-  select coalesce((select role in ('store_associate', 'regional_manager') from profiles where id = auth.uid()), false)
+  select coalesce((select role in ('store_associate', 'regional_manager') from profiles where id = auth.uid() and deactivated_at is null), false)
 $$;
 
 -- Only an Admin changes a user's role, store or regions (service-role / SQL-editor changes have no auth.uid() and pass).
@@ -611,7 +614,7 @@ create or replace function prevent_unauthorized_role_change()
 returns trigger as $$
 begin
   if auth.uid() is null then return new; end if;
-  if (new.role is distinct from old.role or new.store_id is distinct from old.store_id or new.regions is distinct from old.regions)
+  if (new.role is distinct from old.role or new.store_id is distinct from old.store_id or new.regions is distinct from old.regions or new.deactivated_at is distinct from old.deactivated_at)
      and coalesce(current_user_role(), '') <> 'admin' then
     raise exception 'Only an Admin can change a user''s role, store or regions';
   end if;

@@ -12946,19 +12946,21 @@ function UserRolesPanel({ currentUserId, stores }) {
   const [savingId, setSavingId] = useState(null);
   const [form, setForm] = useState({ email: "", displayName: "", role: "store_associate", storeId: "", regions: [] });
   const [inviting, setInviting] = useState(false);
+  const [removingId, setRemovingId] = useState(null);
 
   const regionOptions = [...new Set((stores || []).map((x) => (x.region || "").trim()).filter(Boolean))].sort();
   const storeOptions = (stores || []).slice().sort((a, b) => (a.name || "").localeCompare(b.name || ""));
 
   const load = useCallback(async () => {
-    let r = await supabase.from("profiles").select("id, email, display_name, role, store_id, regions, created_at").order("created_at", { ascending: true });
+    let r = await supabase.from("profiles").select("id, email, display_name, role, store_id, regions, deactivated_at, created_at").order("created_at", { ascending: true });
+    if (r.error) r = await supabase.from("profiles").select("id, email, display_name, role, store_id, regions, created_at").order("created_at", { ascending: true }); // database not yet updated with deactivated_at
     if (r.error) r = await supabase.from("profiles").select("id, email, display_name, role, created_at").order("created_at", { ascending: true });
     if (r.error) { setError(`Couldn't load users: ${r.error.message}`); return; }
     setUsers(r.data || []);
   }, []);
   useEffect(() => { load(); }, [load]);
 
-  const adminCount = (users || []).filter((u) => u.role === "admin").length;
+  const adminCount = (users || []).filter((u) => u.role === "admin" && !u.deactivated_at).length;
 
   // patch: any of { role, store_id, regions }. Moving to a role that doesn't use a store/regions clears them.
   const update = async (user, patch) => {
@@ -12975,6 +12977,40 @@ function UserRolesPanel({ currentUserId, stores }) {
     setUsers((prev) => prev.map((u) => (u.id === user.id ? next : u)));
     if (next.role === "store_associate" && !next.store_id) setNotice(`${user.email || "This person"} has no store yet — they can't use Store Assistant until you choose one.`);
     if (next.role === "regional_manager" && (next.regions || []).length === 0) setNotice(`${user.email || "This person"} has no regions yet — pick at least one.`);
+  };
+
+  // Deactivate ends a person's access but keeps their account and place in this list; Reactivate restores it.
+  const setActive = async (u, active) => {
+    setError(""); setNotice("");
+    if (!active) {
+      if (u.id === currentUserId) { setError("You can't deactivate your own account. Ask another Admin."); return; }
+      if (u.role === "admin" && adminCount <= 1) { setError("There must always be at least one active Admin."); return; }
+      if (!window.confirm(`Deactivate ${u.display_name || u.email}? They won't be able to sign in or use Tandom until you reactivate them. Nothing they created is deleted.`)) return;
+    }
+    setRemovingId(u.id);
+    try {
+      await invokeEdgeFunction("manage-users", { action: active ? "reactivate" : "deactivate", userId: u.id });
+      setUsers((prev) => prev.map((x) => (x.id === u.id ? { ...x, deactivated_at: active ? null : new Date().toISOString() } : x)));
+      setNotice(`${u.display_name || u.email || "The user"} was ${active ? "reactivated" : "deactivated"}.${active ? "" : " A page they already have open may keep working for up to an hour."}`);
+    } catch (err) {
+      setError(err?.message || `The user couldn't be ${active ? "reactivated" : "deactivated"}.`);
+    } finally { setRemovingId(null); }
+  };
+
+  // Permanently deletes the account (done by the manage-users function; the browser can't delete accounts itself).
+  const remove = async (u) => {
+    setError(""); setNotice("");
+    if (u.id === currentUserId) { setError("You can't remove your own account. Ask another Admin."); return; }
+    if (u.role === "admin" && adminCount <= 1) { setError("There must always be at least one Admin."); return; }
+    if (!window.confirm(`Remove ${u.display_name || u.email}? They won't be able to sign in any more. This can't be undone, but you can invite them again later.`)) return;
+    setRemovingId(u.id);
+    try {
+      await invokeEdgeFunction("manage-users", { action: "remove", userId: u.id });
+      setUsers((prev) => prev.filter((x) => x.id !== u.id));
+      setNotice(`${u.display_name || u.email || "The user"} was removed.`);
+    } catch (err) {
+      setError(err?.message || "The user couldn't be removed.");
+    } finally { setRemovingId(null); }
   };
 
   const toggleRegion = (list, r) => (list.includes(r) ? list.filter((x) => x !== r) : [...list, r]);
@@ -13004,7 +13040,7 @@ function UserRolesPanel({ currentUserId, stores }) {
     <div className="bg-white rounded-lg border border-slate-200 p-4 mt-6">
       <h3 className="text-sm font-semibold text-slate-800 mb-1 flex items-center gap-1.5"><Users size={15} className="text-amber-500" /> Users &amp; Roles</h3>
       <p className="text-xs text-slate-500 mb-3">
-        Accounts are created by invitation only. Each role lands on its own screen: {USER_ROLES.map((r) => `${r.label} → ${r.landing}`).join(" · ")}. Role changes take effect the next time that person loads the app.
+        Accounts are created by invitation only, an Admin can Deactivate someone (they keep their place in the list but can't sign in or use Tandom) or Remove them for good. Each role lands on its own screen: {USER_ROLES.map((r) => `${r.label} → ${r.landing}`).join(" · ")}. Role changes take effect the next time that person loads the app.
       </p>
       {error && <div className="text-sm rounded-md px-3 py-2 mb-3 bg-red-50 text-red-700 border border-red-200">{error}</div>}
       {notice && <div className="text-sm rounded-md px-3 py-2 mb-3 bg-emerald-50 text-emerald-700 border border-emerald-200">{notice}</div>}
@@ -13043,10 +13079,10 @@ function UserRolesPanel({ currentUserId, stores }) {
       {users && (
         <div className="divide-y divide-slate-100 border border-slate-200 rounded-md">
           {users.map((u) => (
-            <div key={u.id} className="px-3 py-2">
+            <div key={u.id} className={`px-3 py-2 ${u.deactivated_at ? "bg-slate-50" : ""}`}>
               <div className="flex items-center gap-3 flex-wrap">
-                <div className="flex-1 min-w-[180px]">
-                  <div className="text-sm text-slate-800 truncate">{u.display_name || u.email}{u.id === currentUserId && <span className="ml-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-400">You</span>}</div>
+                <div className={`flex-1 min-w-[180px] ${u.deactivated_at ? "opacity-60" : ""}`}>
+                  <div className="text-sm text-slate-800 truncate">{u.display_name || u.email}{u.id === currentUserId && <span className="ml-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-400">You</span>}{u.deactivated_at && <span className="ml-1.5 text-[10px] font-semibold uppercase tracking-wide text-red-500 border border-red-200 bg-red-50 rounded px-1.5 py-0.5">Deactivated</span>}</div>
                   {u.display_name && u.display_name !== u.email && <div className="text-xs text-slate-400 truncate">{u.email}</div>}
                 </div>
                 <select className={inputCls + " w-44"} value={u.role || "store_associate"} disabled={savingId === u.id || u.id === currentUserId}
@@ -13058,6 +13094,16 @@ function UserRolesPanel({ currentUserId, stores }) {
                     <option value="">No store yet…</option>
                     {storeOptions.map((x) => <option key={x.id} value={x.id}>{x.name}{x.storeNumber ? ` (#${x.storeNumber})` : ""}</option>)}
                   </select>
+                )}
+                {u.id !== currentUserId && (
+                  <span className="ml-auto flex items-center gap-3">
+                    <button type="button" className="text-xs text-amber-600 font-medium hover:underline disabled:opacity-40" disabled={removingId === u.id || savingId === u.id} onClick={() => setActive(u, !!u.deactivated_at)}>
+                      {u.deactivated_at ? "Reactivate" : "Deactivate"}
+                    </button>
+                    <button type="button" className="text-xs text-red-500 font-medium hover:underline disabled:opacity-40" disabled={removingId === u.id || savingId === u.id} onClick={() => remove(u)}>
+                      {removingId === u.id ? "Working…" : "Remove"}
+                    </button>
+                  </span>
                 )}
               </div>
               {u.role === "regional_manager" && (
@@ -15129,7 +15175,8 @@ function AppContent({ session }) {
     const uid = session?.user?.id;
     if (!uid) return;
     try {
-      let r = await supabase.from("profiles").select("role, store_id, regions, display_name").eq("id", uid).maybeSingle();
+      let r = await supabase.from("profiles").select("role, store_id, regions, display_name, deactivated_at").eq("id", uid).maybeSingle();
+      if (r.error) r = await supabase.from("profiles").select("role, store_id, regions, display_name").eq("id", uid).maybeSingle(); // database not yet updated with deactivated_at
       if (r.error) r = await supabase.from("profiles").select("role").eq("id", uid).maybeSingle(); // older database without store/regions yet
       setProfile(r.error || !r.data?.role ? null : r.data);
     } catch (e) { setProfile(null); }
@@ -15928,6 +15975,9 @@ function AppContent({ session }) {
 
   if (profile === undefined) {
     return <div className="min-h-[400px] flex items-center justify-center text-slate-400 text-sm gap-2"><RefreshCw size={16} className="animate-spin" /> Checking your access…</div>;
+  }
+  if (profile && profile.deactivated_at) {
+    return <AccessMessageScreen title="Your account has been deactivated" body="An administrator has turned off this account. Ask them to reactivate it if you should have access." onRetry={() => { setProfile(undefined); loadProfile(); }} onSignOut={signOut} />;
   }
   if (!profile) {
     return <AccessMessageScreen title="Your account isn't set up yet" body="This account has no role. Ask an administrator to invite you or assign your role, then try again." onRetry={() => { setProfile(undefined); loadProfile(); }} onSignOut={signOut} />;

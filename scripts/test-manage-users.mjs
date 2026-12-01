@@ -3,17 +3,19 @@
 import assert from "node:assert/strict";
 import { handleManageUsers } from "../supabase/functions/_shared/manage-users-handler.js";
 
-function makeDb(tables, { inviteError } = {}) {
-  const invites = [];
+function makeDb(tables, { inviteError, deleteError, banError } = {}) {
+  const invites = []; const deleted = []; const bans = []; const opts = { deleteError, banError };
   class Q {
-    constructor(t) { this.t = t; this.f = []; this.ins = null; this.ups = null; }
+    constructor(t) { this.t = t; this.f = []; this.ins = null; this.ups = null; this.upd = null; }
     insert(r) { this.ins = Array.isArray(r) ? r : [r]; return this; }
     upsert(r) { this.ups = r; return this; }
+    update(p) { this.upd = p; return this; }
     select() { return this; }
     eq(c, v) { this.f.push((r) => r[c] === v); return this; }
     range() { return this; }
     run() {
       const rows = (tables[this.t] ||= []);
+      if (this.upd) { rows.filter((r) => this.f.every((f) => f(r))).forEach((r) => Object.assign(r, this.upd)); return { data: null, error: null }; }
       if (this.ins) { rows.push(...this.ins); return { data: this.ins, error: null }; }
       if (this.ups) { const i = rows.findIndex((r) => r.id === this.ups.id); if (i >= 0) rows[i] = { ...rows[i], ...this.ups }; else rows.push(this.ups); return { data: null, error: null }; }
       return { data: rows.filter((r) => this.f.every((f) => f(r))), error: null };
@@ -22,11 +24,11 @@ function makeDb(tables, { inviteError } = {}) {
     then(res, rej) { return Promise.resolve(this.run()).then(res, rej); }
   }
   return {
-    invites,
+    invites, deleted, bans,
     from: (t) => new Q(t),
     auth: {
       getUser: async (tok) => ({ adminTok: { id: "a" }, cmTok: { id: "c" } }[tok] ? { data: { user: { adminTok: { id: "a" }, cmTok: { id: "c" } }[tok] }, error: null } : { data: { user: null }, error: { message: "bad" } }),
-      admin: { inviteUserByEmail: async (email, opts) => { if (inviteError) return { data: null, error: { message: inviteError } }; invites.push({ email, opts }); const user = { id: `new-${invites.length}` }; (tables.profiles ||= []).push({ id: user.id, email, role: "store_associate" }); return { data: { user }, error: null }; } },
+      admin: { updateUserById: async (id, attrs) => { if (opts && opts.banError) return { error: { message: opts.banError } }; bans.push({ id, ...attrs }); return { error: null }; }, deleteUser: async (id) => { if (opts && opts.deleteError) return { error: { message: opts.deleteError } }; deleted.push(id); const i = (tables.profiles || []).findIndex((r) => r.id === id); if (i >= 0) tables.profiles.splice(i, 1); return { error: null }; }, inviteUserByEmail: async (email, opts) => { if (inviteError) return { data: null, error: { message: inviteError } }; invites.push({ email, opts }); const user = { id: `new-${invites.length}` }; (tables.profiles ||= []).push({ id: user.id, email, role: "store_associate" }); return { data: { user }, error: null }; } },
     },
   };
 }
@@ -59,4 +61,20 @@ assert.equal((await call("adminTok", { ...base, role: "regional_manager", region
 { const r = await call("adminTok", base, mk(), { inviteError: "A user with this email address has already been registered" }); assert.equal(r.res.status, 409); ok("existing account -> 409 with guidance"); }
 { const r = await call("adminTok", base, mk(), { inviteError: "SMTP down" }); assert.equal(r.res.status, 502); ok("email failure -> 502"); }
 { const r = await call("adminTok", { ...base, redirectTo: "javascript:alert(1)" }); assert.equal(r.res.status, 400); ok("redirectTo must be a web address"); }
+const withPeople = () => ({ ...mk(), profiles: [{ id: "a", email: "a@x.com", role: "admin" }, { id: "a2", email: "a2@x.com", role: "admin" }, { id: "c", email: "c@x.com", role: "category_manager" }, { id: "w", email: "w@x.com", role: "store_associate" }] });
+{ const r = await call("adminTok", { action: "remove", userId: "w" }, withPeople()); assert.equal(r.res.status, 200); assert.deepEqual(r.db.deleted, ["w"]); assert.ok(!r.t.profiles.some((p) => p.id === "w")); assert.equal(r.t.activity_log[0].action, "user_removed"); ok("an Admin can remove a user; it is logged"); }
+{ const r = await call("adminTok", { action: "remove", userId: "a" }, withPeople()); assert.equal(r.res.status, 400); assert.equal(r.db.deleted.length, 0); ok("can't remove yourself"); }
+{ const r = await call("adminTok", { action: "remove", userId: "a2" }, withPeople()); assert.equal(r.res.status, 200); ok("another Admin can be removed while one remains"); }
+{ const t = { ...mk(), profiles: [{ id: "a", email: "a@x.com", role: "admin" }, { id: "c", email: "c@x.com", role: "category_manager" }] }; const r = await call("adminTok", { action: "remove", userId: "a" }, t); assert.equal(r.res.status, 400); ok("never leaves zero Admins"); }
+{ const r = await call("cmTok", { action: "remove", userId: "w" }, withPeople()); assert.equal(r.res.status, 403); assert.equal(r.db.deleted.length, 0); ok("only an Admin can remove users"); }
+{ const r = await call("adminTok", { action: "remove", userId: "nope" }, withPeople()); assert.equal(r.res.status, 404); ok("unknown user -> 404"); }
+{ const r = await call("adminTok", { action: "remove" }, withPeople()); assert.equal(r.res.status, 400); ok("userId required"); }
+{ const r = await call("adminTok", { action: "remove", userId: "w" }, withPeople(), { deleteError: "boom" }); assert.equal(r.res.status, 502); ok("a failed delete is reported"); }
+{ const r = await call("adminTok", { action: "deactivate", userId: "w" }, withPeople()); assert.equal(r.res.status, 200); assert.ok(r.t.profiles.find((p) => p.id === "w").deactivated_at); assert.deepEqual(r.db.bans, [{ id: "w", ban_duration: "876000h" }]); assert.equal(r.t.activity_log[0].action, "user_deactivated"); ok("deactivate flags the profile, bans sign-in, logs it; the person stays in the list"); }
+{ const t = withPeople(); t.profiles.find((p) => p.id === "w").deactivated_at = "2026-12-01T00:00:00Z"; const r = await call("adminTok", { action: "reactivate", userId: "w" }, t); assert.equal(r.res.status, 200); assert.equal(r.t.profiles.find((p) => p.id === "w").deactivated_at, null); assert.deepEqual(r.db.bans, [{ id: "w", ban_duration: "none" }]); ok("reactivate clears the flag and lifts the ban"); }
+{ const r = await call("adminTok", { action: "deactivate", userId: "a" }, withPeople()); assert.equal(r.res.status, 400); assert.equal(r.db.bans.length, 0); ok("can't deactivate yourself"); }
+{ const t = { ...mk(), profiles: [{ id: "a", email: "a@x.com", role: "admin" }, { id: "a2", email: "a2@x.com", role: "admin", deactivated_at: "2026-11-01T00:00:00Z" }] }; const r = await call("adminTok", { action: "deactivate", userId: "a2" }, t); assert.equal(r.res.status, 200); ok("an already-deactivated Admin can be deactivated again without tripping the last-Admin rule"); }
+{ const r = await call("cmTok", { action: "deactivate", userId: "w" }, withPeople()); assert.equal(r.res.status, 403); ok("only an Admin can deactivate"); }
+{ const t = withPeople(); t.profiles.find((p) => p.id === "a").deactivated_at = "2026-12-01T00:00:00Z"; const r = await call("adminTok", { action: "remove", userId: "w" }, t); assert.equal(r.res.status, 403); assert.match(r.json.error, /deactivated/); ok("a deactivated Admin is turned away by every function"); }
+{ const r = await call("adminTok", { action: "deactivate", userId: "w" }, withPeople(), { banError: "nope" }); assert.equal(r.res.status, 502); ok("a failed sign-in block is reported"); }
 console.log(`\n${n} passed`);

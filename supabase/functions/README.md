@@ -117,3 +117,10 @@ Both are deterministic (no model call, no API key). Run the latest `supabase/sch
 ## Create a planogram from photos or a PDF
 
 `planogram-from-photo` uses the same `ANTHROPIC_API_KEY` (optional `PHOTO_PLANOGRAM_MODEL`) and the latest `schema.sql` (registers `photo-planogram-agent`). The app sends each photo or PDF, gets back sections, shelves and items, matches items to the Product Library, and shows a draft screen. Only when a person clicks Create does a Work-in-Progress planogram get built (`_shared/photo-planogram.js`); unmatched items become "?" boxes. Tests: `scripts/test-photo-planogram.mjs`, `scripts/test-photo-planogram-handler.mjs`.
+
+
+### manage-users: removing a user
+
+`POST { action: "remove", userId }` (Admin only) permanently deletes the account; its profile goes with it and other records that pointed at the person keep their data with the person left blank. An Admin can't remove themselves or the last Admin. The Users & Roles list in Settings has a Remove button on each row.
+
+`POST { action: "deactivate" | "reactivate", userId }` (Admin only) blocks or restores access without deleting anything: the profile is flagged `deactivated_at` (so `current_user_role()` is null for them and every database rule and function turns them away) and their sign-in is banned. Needs the latest `supabase/schema.sql` (adds `profiles.deactivated_at`).
