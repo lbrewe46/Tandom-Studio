@@ -47,9 +47,12 @@ jobs:
         run: |
           if [ -n "$ANTHROPIC_API_KEY" ]; then
             supabase secrets set ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" --yes --project-ref "$SUPABASE_PROJECT_ID"
+<<<<<<< HEAD
             if [ -n "$ANTHROPIC_WORKSPACE_ID" ]; then
               supabase secrets set ANTHROPIC_WORKSPACE_ID="$ANTHROPIC_WORKSPACE_ID" --yes --project-ref "$SUPABASE_PROJECT_ID"
             fi
+=======
+>>>>>>> 969a67b9caf53f6f5a4e9be0713fe8687129e454
           else
             echo "No ANTHROPIC_API_KEY repository secret — Ask Tandom will answer 'not set up yet' until you add one."
           fi
