@@ -30,22 +30,22 @@ jobs:
         run: |
           test -n "$SUPABASE_ACCESS_TOKEN" || { echo "Missing repository secret SUPABASE_ACCESS_TOKEN"; exit 1; }
           test -n "$SUPABASE_PROJECT_ID" || { echo "Missing repository secret SUPABASE_PROJECT_ID"; exit 1; }
-      - run: supabase functions deploy draft-reset --project-ref "$SUPABASE_PROJECT_ID"
-      - run: supabase functions deploy apply-proposal --project-ref "$SUPABASE_PROJECT_ID"
-      - run: supabase functions deploy ask-tandom --project-ref "$SUPABASE_PROJECT_ID"
-      - run: supabase functions deploy reset-impact --project-ref "$SUPABASE_PROJECT_ID"
-      - run: supabase functions deploy execution-followup --project-ref "$SUPABASE_PROJECT_ID"
-      - run: supabase functions deploy compliance-check --project-ref "$SUPABASE_PROJECT_ID"
-      - run: supabase functions deploy planogram-from-photo --project-ref "$SUPABASE_PROJECT_ID"
-      - run: supabase functions deploy manage-users --project-ref "$SUPABASE_PROJECT_ID"
-      - run: supabase functions deploy fetch-sheet --project-ref "$SUPABASE_PROJECT_ID"
-      - run: supabase functions deploy draft-assortment --project-ref "$SUPABASE_PROJECT_ID"
+      - run: supabase functions deploy draft-reset --yes --project-ref "$SUPABASE_PROJECT_ID"
+      - run: supabase functions deploy apply-proposal --yes --project-ref "$SUPABASE_PROJECT_ID"
+      - run: supabase functions deploy ask-tandom --yes --project-ref "$SUPABASE_PROJECT_ID"
+      - run: supabase functions deploy reset-impact --yes --project-ref "$SUPABASE_PROJECT_ID"
+      - run: supabase functions deploy execution-followup --yes --project-ref "$SUPABASE_PROJECT_ID"
+      - run: supabase functions deploy compliance-check --yes --project-ref "$SUPABASE_PROJECT_ID"
+      - run: supabase functions deploy planogram-from-photo --yes --project-ref "$SUPABASE_PROJECT_ID"
+      - run: supabase functions deploy manage-users --yes --project-ref "$SUPABASE_PROJECT_ID"
+      - run: supabase functions deploy fetch-sheet --yes --project-ref "$SUPABASE_PROJECT_ID"
+      - run: supabase functions deploy draft-assortment --yes --project-ref "$SUPABASE_PROJECT_ID"
       - name: Set the Ask Tandom model API key (only if the repository secret exists)
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           if [ -n "$ANTHROPIC_API_KEY" ]; then
-            supabase secrets set ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" --project-ref "$SUPABASE_PROJECT_ID"
+            supabase secrets set ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" --yes --project-ref "$SUPABASE_PROJECT_ID"
           else
             echo "No ANTHROPIC_API_KEY repository secret — Ask Tandom will answer 'not set up yet' until you add one."
           fi
