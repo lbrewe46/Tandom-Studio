@@ -57,7 +57,7 @@ export function validateParams(body) {
   const compare = p.compare === undefined ? "prior" : p.compare;
   if (!["prior", "yoy"].includes(compare)) return { error: "compare must be prior or yoy" };
   const scope = p.scope || { type: "all" };
-  if (!["all", "region", "cluster", "format", "store", "storeAttr"].includes(scope.type)) return { error: "scope.type is not recognised" };
+  if (!["all", "retailer", "region", "cluster", "format", "store", "storeAttr"].includes(scope.type)) return { error: "scope.type is not recognised" };
   if (scope.type === "storeAttr" && (typeof scope.fieldId !== "string" || !scope.fieldId)) return { error: "scope.fieldId is required for a store attribute scope" };
   const pfIn = p.planogramFilter;
   if (pfIn !== undefined && pfIn !== null && (typeof pfIn !== "object" || typeof pfIn.fieldId !== "string" || typeof pfIn.value !== "string")) return { error: "planogramFilter needs a fieldId and a value" };

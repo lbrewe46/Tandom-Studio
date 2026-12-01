@@ -77,6 +77,7 @@ assert.equal(byRegion.maturing, 1); ok("rollup reports maturing stores separatel
 assert.equal(rollupResetImpact([r], "store").groups.length, 2); ok("by Store: one group per measured store");
 assert.equal(rollupResetImpact([r], "category").groups[0].label, "Soda"); assert.equal(rollupResetImpact([r], "department").groups[0].label, "Grocery"); assert.equal(rollupResetImpact([r], "cluster").groups[0].label, "Urban"); ok("by Category / Department / Cluster");
 assert.equal(rollupResetImpact([r], "format").groups[0].label, "Large"); ok("by Store format");
+assert.equal(rollupResetImpact([r], "retailer").groups[0].label, "(No Retailer)"); ok("by Retailer: stores with no retailer group as (No Retailer)");
 near(byRegion.total.metrics.sales.post, 460, "grand total"); ok("grand total row");
 near(byRegion.total.salesPerLinearFt.pre, 400 / (2 * 15 / 12), "sales per linear ft pre"); ok("sales per linear foot");
 // two planograms in one rollup keep their own control trend

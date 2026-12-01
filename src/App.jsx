@@ -21,6 +21,8 @@ import { PLAN_STATUSES, buildPack, contextRows, storeGroups, planStatusLabel, pl
 import { startUsageTracking } from "./lib/usage.js";
 import { LABOR_STANDARD_FIELDS, LABOR_POOLS, mergeLaborSettings, countResetChanges, estimateResetHours, blackoutRanges, buildResetJobs, scheduleResets, laborCalibration, scaleStandards } from "./lib/labor.js";
 import { buildStoreOrderList } from "./lib/orders.js";
+import { planStoreImport, storeTemplateHeaders } from "./lib/store-import.js";
+import { gtinKey, matchKeys, codeForms, detectUpcStyle, summarizeUpcs, canonicalizeUpc, toUpcA, UPC_STYLES, UPC_STYLE_LABELS } from "../supabase/functions/_shared/gtin.js";
 import { buildDraft, draftStats, buildPlanogramFromDraft, DEFAULT_PLACEHOLDER_DIMS } from "../supabase/functions/_shared/photo-planogram.js";
 import { DEFAULT_COMPLIANCE_SETTINGS, mergeComplianceSettings, thresholdFor, expectedPositions, scoreSection, storeCompliance, fixList, syncFixTasks, complianceMatrix, sameMissReport, reviewQueue, aiAccuracy, COMPLIANCE_TASK_TYPE } from "../supabase/functions/_shared/compliance.js";
 import { coreProfile, coreForecasts, coreValueScale, buildContext, segmentTree, slowMovers, forecastFor, recommend, scopeOptions, DEFAULT_ASSUMPTIONS } from "../supabase/functions/_shared/assortment.js";
@@ -260,7 +262,8 @@ function getAttrByLabel(product, schema, labelCandidates) {
 function getPrimaryKeyValue(item, schema, primaryKeyField) {
   if (primaryKeyField === "upc") {
     const v = getAttrByLabel(item, schema, ["upc"]);
-    return v ? v.trim().toLowerCase() : "";
+    // matched on the standard 14-digit form, so a 12, 13 or 14 digit version of the same code is the same key
+    return v ? gtinKey(v, { style: upcStyleSetting }) || v.trim().toLowerCase() : "";
   }
   return (item.sku || "").trim().toLowerCase();
 }
@@ -349,6 +352,17 @@ async function findRepositoryImage(repo, key, orientation) {
 // {images, matchedCount} — images is the full updated map, matchedCount is how many were found.
 // Uses repo.keyField (defaults to UPC) rather than the global product-matching primary key,
 // since the image lookup key and the import-matching key don't have to be the same field.
+// A UPC may be named in the image folder in a different form from the one in the library (with or without the leading
+// zero or check digit), so try the usual forms of it. SKUs are tried as typed.
+async function findRepositoryImageAny(repo, key, orientation) {
+  const forms = (repo.keyField || "upc") === "sku" ? [key] : codeForms(key, { style: upcStyleSetting });
+  for (const f of forms) {
+    const url = await findRepositoryImage(repo, f, orientation);
+    if (url) return url;
+  }
+  return null;
+}
+
 async function matchProductImagesFromRepo(product, repo, schema) {
   const key = getPrimaryKeyValueRaw(product, schema, repo.keyField || "upc");
   const images = { ...product.images };
@@ -356,7 +370,7 @@ async function matchProductImagesFromRepo(product, repo, schema) {
   if (!key) return { images, matchedCount };
   for (const o of ORIENTATIONS) {
     if (images[o.id]) continue;
-    const found = await findRepositoryImage(repo, key, o.id);
+    const found = await findRepositoryImageAny(repo, key, o.id);
     if (found) { images[o.id] = found; matchedCount++; }
   }
   return { images, matchedCount };
@@ -994,7 +1008,7 @@ function OrientationImages({ images, onChange, repo, lookupKey, upcLookup, upc }
       let count = 0;
       for (const o of ORIENTATIONS) {
         if (images[o.id]) continue;
-        const url = await findRepositoryImage(repo, lookupKey, o.id);
+        const url = await findRepositoryImageAny(repo, lookupKey, o.id);
         if (url) { found[o.id] = url; count++; }
       }
       if (count > 0) onChange({ ...images, ...found });
@@ -1467,6 +1481,11 @@ function parsePerformanceWorkbook(file, products, stores, productSchema, primary
         const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { defval: "" });
 
         const keyLabel = primaryKeyField === "upc" ? "UPC" : "SKU";
+        // UPC column: work out how this file formats its UPCs, then compare on the standard 14-digit form so 10, 11, 12, 13
+        // and 14 digit versions of one code all find the same product. Only the UPC column is read this way, never SKUs.
+        const upcCol = rows.map((r) => r.UPC).filter((v) => v !== undefined && v !== "");
+        const upcStyle = upcStyleSetting === "auto" ? detectUpcStyle(upcCol).style : upcStyleSetting;
+        const upcReport = summarizeUpcs(upcCol, { style: upcStyle });
         // A row can identify its product by SKU or UPC (whichever column it has), whatever the primary key setting says.
         // Codes are compared as digits without leading zeros (spreadsheets drop them from UPCs), names ignore case and extra spaces.
         const normCode = (v) => { const t = String(v ?? "").trim().toLowerCase(); return /^[0-9\s-]+$/.test(t) ? t.replace(/[\s-]/g, "").replace(/^0+(?=.)/, "") : t; };
@@ -1477,6 +1496,9 @@ function parsePerformanceWorkbook(file, products, stores, productSchema, primary
           const primary = getPrimaryKeyValue(p, productSchema, primaryKeyField);
           const codes = [primary, (p.sku || ""), getAttrByLabel(p, productSchema, ["upc"]) || ""];
           codes.forEach((c) => { const k = normCode(c); if (k && !byKey[k]) byKey[k] = p.id; });
+          const libUpc = getAttrByLabel(p, productSchema, ["upc"]);
+          const gk = libUpc ? gtinKey(libUpc, { style: upcStyle }) : "";
+          if (gk && !byKey["g:" + gk]) byKey["g:" + gk] = p.id;
           byName[normName(p.name)] = p.id;
         });
 
@@ -1496,7 +1518,8 @@ function parsePerformanceWorkbook(file, products, stores, productSchema, primary
         rows.forEach((r) => {
           const codeCells = [r[keyLabel], r.SKU, r.UPC].map(normCode).filter(Boolean);
           const name = normName(r["Product Name"]);
-          const productId = codeCells.map((k) => byKey[k]).find(Boolean) || (name && byName[name]) || null;
+          const gtinCells = r.UPC === undefined || r.UPC === "" ? [] : matchKeys(r.UPC, { style: upcStyle }).map((k) => "g:" + k);
+          const productId = codeCells.map((k) => byKey[k]).find(Boolean) || gtinCells.map((k) => byKey[k]).find(Boolean) || (name && byName[name]) || null;
           const weekEnding = toISODate(r["Week Ending (YYYY-MM-DD)"] || r["Week Ending"]);
           if (!productId || !weekEnding) {
             unmatchedRows++;
@@ -1526,7 +1549,7 @@ function parsePerformanceWorkbook(file, products, stores, productSchema, primary
           matchedRows++;
         });
 
-        resolve({ grouped, matchedRows, unmatchedRows, unmatchedStoreRows, totalRows: rows.length, unmatchedList: [...unmatchedWhy.entries()].map(([label, e]) => ({ label, ...e })).sort((x, y) => y.rows - x.rows) });
+        resolve({ grouped, matchedRows, unmatchedRows, unmatchedStoreRows, upcReport, totalRows: rows.length, unmatchedList: [...unmatchedWhy.entries()].map(([label, e]) => ({ label, ...e })).sort((x, y) => y.rows - x.rows) });
       } catch (err) {
         reject(err);
       }
@@ -1649,6 +1672,7 @@ function rollupImpactRows(rows, label = "All stores") {
 }
 
 const IMPACT_DIMENSIONS = [
+  { id: "retailer", label: "Retailer" },
   { id: "region", label: "Region" },
   { id: "store", label: "Store" },
   { id: "category", label: "Category" },
@@ -1676,7 +1700,7 @@ function rollupResetImpact(impacts, dimension, lookup) {
       if (r.status !== "measured") return;
       const attrDim = typeof dimension === "string" && /^[sp]attr:/.test(dimension);
       const label = attrDim ? (dimension[0] === "s" ? attrLabel(storesById[r.storeId], dimension.slice(6)) : attrLabel(planogramsById[imp.planogramId], dimension.slice(6))) || `(No ${(lookup && lookup.fields && lookup.fields[dimension]) || "value"})` : ({
-        region: r.region, store: `${r.storeName}${r.storeNumber ? ` (#${r.storeNumber})` : ""}`, format: r.format,
+        retailer: r.retailer, region: r.region, store: `${r.storeName}${r.storeNumber ? ` (#${r.storeNumber})` : ""}`, format: r.format,
         category: imp.planogram.category, department: imp.planogram.department, cluster: imp.planogram.cluster, planogram: imp.planogram.name,
       }[dimension]) || `(No ${(IMPACT_DIMENSIONS.find((d) => d.id === dimension) || {}).label || dimension})`;
       if (!groups.has(label)) groups.set(label, []);
@@ -1714,6 +1738,19 @@ function dosTone(dos, target) {
 }
 // Gives the product boxes the category's days-of-supply target without threading it through every layer.
 const DosTargetContext = React.createContext(() => null);
+
+// How this company formats its UPCs (Settings → UPC format). "auto" guesses per code and per import file.
+let upcStyleSetting = "auto";
+function setUpcStyleSetting(v) { upcStyleSetting = UPC_STYLES.includes(v) ? v : "auto"; }
+
+// "Multiple retailers" (Settings). Off by default: a single-retailer setup never sees a Retailer field, filter or
+// grouping. A small shared flag rather than a prop threaded through every screen; the app sets it from the saved setting.
+let multiRetailerOn = false;
+const multiRetailerListeners = new Set();
+function setMultiRetailerFlag(v) { v = !!v; if (v === multiRetailerOn) return; multiRetailerOn = v; multiRetailerListeners.forEach((l) => l()); }
+function useMultiRetailer() {
+  return React.useSyncExternalStore((cb) => { multiRetailerListeners.add(cb); return () => multiRetailerListeners.delete(cb); }, () => multiRetailerOn);
+}
 
 const DEFAULT_OVERLAY_SETTINGS = {
   mode: "off", // off | always | noImageOnly
@@ -2688,11 +2725,13 @@ const sortStoresByName = (list) => [...(list || [])].sort((a, b) =>
   String(a.name || "").localeCompare(String(b.name || ""), undefined, { numeric: true, sensitivity: "base" })
   || String(a.storeNumber || "").localeCompare(String(b.storeNumber || ""), undefined, { numeric: true, sensitivity: "base" }));
 
-function StoreForm({ initial, storeSchema, onSave, onCancel }) {
+function StoreForm({ initial, storeSchema, retailers = [], onSave, onCancel }) {
+  const multiRetailer = useMultiRetailer();
   const [attributes, setAttributes] = useState(initial?.attributes || {});
   const [name, setName] = useState(initial?.name || "");
   const [storeNumber, setStoreNumber] = useState(initial?.storeNumber || "");
   const [address, setAddress] = useState(initial?.address || "");
+  const [retailer, setRetailer] = useState(initial?.retailer || "");
   const [region, setRegion] = useState(initial?.region || "");
   const [cluster, setCluster] = useState(initial?.cluster || "");
   const [format, setFormat] = useState(initial?.format || STORE_FORMATS[0]);
@@ -2706,6 +2745,7 @@ function StoreForm({ initial, storeSchema, onSave, onCancel }) {
       name: name.trim(),
       storeNumber: storeNumber.trim(),
       address: address.trim(),
+      retailer: retailer.trim(),
       region: region.trim(),
       cluster: cluster.trim(),
       format,
@@ -2721,6 +2761,10 @@ function StoreForm({ initial, storeSchema, onSave, onCancel }) {
         <Field label="Store Name"><input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} autoFocus placeholder="e.g. Downtown Market" /></Field>
         <Field label="Store Number"><input className={inputCls} value={storeNumber} onChange={(e) => setStoreNumber(e.target.value)} placeholder="e.g. 4821" /></Field>
       </div>
+      {multiRetailer && <Field label="Retailer">
+        <input className={inputCls} list="store-retailers" value={retailer} onChange={(e) => setRetailer(e.target.value)} placeholder="e.g. Harvest Fresh Markets" />
+        <datalist id="store-retailers">{retailers.map((r) => <option key={r} value={r} />)}</datalist>
+      </Field>}
       <Field label="Address"><input className={inputCls} value={address} onChange={(e) => setAddress(e.target.value)} /></Field>
       <div className="grid grid-cols-2 gap-3">
         <Field label="Region"><input className={inputCls} value={region} onChange={(e) => setRegion(e.target.value)} placeholder="e.g. Midwest" /></Field>
@@ -2764,6 +2808,7 @@ function StoreForm({ initial, storeSchema, onSave, onCancel }) {
 
 const STORE_LIST_COLUMNS = [
   { id: "name", label: "Name", locked: true, defaultOn: true },
+  { id: "retailer", label: "Retailer", defaultOn: true },
   { id: "storeNumber", label: "Store #", defaultOn: true },
   { id: "status", label: "Status", defaultOn: true },
   { id: "format", label: "Format", defaultOn: true },
@@ -2773,16 +2818,95 @@ const STORE_LIST_COLUMNS = [
   { id: "squareFootage", label: "Sq Ft", defaultOn: true },
 ];
 
-function StoreLibrary({ stores, storeSchema, onCreate, onUpdate, onDelete }) {
-  const { columns, visible, toggle } = useColumnPrefs("tandom:storeListColumns", STORE_LIST_COLUMNS, storeSchema);
+function downloadStoreTemplate(storeSchema, multiRetailer) {
+  const headers = storeTemplateHeaders(storeSchema, { multiRetailer });
+  const ws = XLSX.utils.aoa_to_sheet([headers]);
+  ws["!cols"] = headers.map((h) => ({ wch: Math.max(14, h.length + 2) }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Stores");
+  const notes = [
+    ["Field", "Notes"],
+    ["Name", "Required"],
+    ...(multiRetailer ? [["Retailer", "Which retailer or banner owns the store"]] : []),
+    ["Store Number", "Used to match stores already in the library (then Name). Matched stores are updated, not duplicated"],
+    ["Address, Region, Cluster", "Free text"],
+    ["Format", `One of: ${STORE_FORMATS.join(", ")}`],
+    ["Sq Footage", "Number"],
+    ["Status", `One of: ${STORE_STATUSES.join(", ")}. Blank means Live for new stores`],
+    ...(storeSchema || []).map((f) => [f.label, `${f.type === "boolean" ? "Yes or No" : f.type === "number" ? "Number" : f.type === "select" ? `One of: ${f.options || ""}` : "Text"} (your store attribute)`]),
+    [],
+    ["Note:", "A blank cell never erases what a store already has. Any extra column can be added as a new store attribute when you upload."],
+  ];
+  const ws2 = XLSX.utils.aoa_to_sheet(notes);
+  ws2["!cols"] = [{ wch: 26 }, { wch: 70 }];
+  XLSX.utils.book_append_sheet(wb, ws2, "Instructions");
+  XLSX.writeFile(wb, "store_import_template.xlsx");
+}
+
+function readSheetRows(file, preferredSheet) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const isCsv = /\.csv$/i.test(file.name || "");
+        const wb = XLSX.read(new Uint8Array(e.target.result), { type: "array", raw: isCsv }); // CSV keeps cell text as typed (store numbers keep their zeros)
+        const name = wb.SheetNames.find((n) => n.toLowerCase() === preferredSheet) || wb.SheetNames[0];
+        resolve(XLSX.utils.sheet_to_json(wb.Sheets[name], { defval: "" }));
+      } catch (err) { reject(err); }
+    };
+    reader.onerror = () => reject(new Error("Could not read the file."));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+function StoreLibrary({ stores, storeSchema, onCreate, onUpdate, onDelete, onUpdateStoreSchema }) {
+  const multiRetailer = useMultiRetailer();
+  const storeColumns = React.useMemo(() => (multiRetailer ? STORE_LIST_COLUMNS : STORE_LIST_COLUMNS.filter((c) => c.id !== "retailer")), [multiRetailer]);
+  const { columns, visible, toggle } = useColumnPrefs("tandom:storeListColumns", storeColumns, storeSchema);
   const [editing, setEditing] = useState(null);
   const [query, setQuery] = useState("");
   const [viewMode, setViewMode] = useState("grid"); // grid | list
   const [statusFilter, setStatusFilter] = useState("All");
+  const retailers = React.useMemo(() => [...new Set((stores || []).map((s) => (s.retailer || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b)), [stores]);
+  const [retailerFilter, setRetailerFilter] = useState("All");
+  const [importing, setImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState(null);
+  const [importStatus, setImportStatus] = useState(null);
+  const [addColumns, setAddColumns] = useState(true);
+  const storeFileRef = useRef(null);
+  const handleStoreFile = async (file) => {
+    if (!file) return;
+    setImporting(true); setImportStatus(null); setImportProgress({ current: 0, total: 0 });
+    try {
+      const rows = await readSheetRows(file, "stores");
+      const plan = planStoreImport(rows, { schema: storeSchema, stores, formats: STORE_FORMATS, statuses: STORE_STATUSES, addColumns, newId: uid });
+      const total = plan.creates.length + plan.updates.length;
+      if (total === 0) {
+        setImportStatus({ type: "error", message: "No stores found. The file needs a Name column (use the template) and at least one row with a name." });
+        return;
+      }
+      if (plan.newFields.length > 0 && onUpdateStoreSchema) onUpdateStoreSchema([...(storeSchema || []), ...plan.newFields]);
+      let done = 0;
+      for (const s of plan.creates) { onCreate(s); done++; if (done % 15 === 0) { setImportProgress({ current: done, total }); await new Promise((res) => setTimeout(res, 0)); } }
+      for (const s of plan.updates) { onUpdate(s); done++; if (done % 15 === 0) { setImportProgress({ current: done, total }); await new Promise((res) => setTimeout(res, 0)); } }
+      const parts = [];
+      if (plan.creates.length) parts.push(`Created ${plan.creates.length} store${plan.creates.length !== 1 ? "s" : ""}.`);
+      if (plan.updates.length) parts.push(`Updated ${plan.updates.length} existing store${plan.updates.length !== 1 ? "s" : ""} (matched by store number or name).`);
+      if (plan.newFields.length) parts.push(`Added store attribute${plan.newFields.length !== 1 ? "s" : ""}: ${plan.newFields.map((f) => f.label).join(", ")}.`);
+      if (plan.skipped) parts.push(`${plan.skipped} row${plan.skipped !== 1 ? "s" : ""} skipped (no name).`);
+      setImportStatus({ type: plan.warnings.length ? "warn" : "ok", message: parts.join(" "), warnings: plan.warnings });
+    } catch (err) {
+      setImportStatus({ type: "error", message: "Couldn't read that file. Use an Excel (.xlsx/.xls) or CSV file laid out like the template." });
+    } finally {
+      setImporting(false); setImportProgress(null);
+      if (storeFileRef.current) storeFileRef.current.value = "";
+    }
+  };
   if (editing) {
     return (
       <StoreForm
         storeSchema={storeSchema}
+        retailers={retailers}
         initial={editing === "new" ? null : editing}
         onCancel={() => setEditing(null)}
         onSave={(s) => { editing === "new" ? onCreate(s) : onUpdate(s); setEditing(null); }}
@@ -2790,12 +2914,13 @@ function StoreLibrary({ stores, storeSchema, onCreate, onUpdate, onDelete }) {
     );
   }
   const q = query.trim().toLowerCase();
-  const statusFiltered = statusFilter === "All" ? stores : stores.filter((s) => storeEffectiveStatus(s) === statusFilter);
+  const retailerScoped = !multiRetailer || retailerFilter === "All" ? stores : stores.filter((s) => (s.retailer || "") === retailerFilter);
+  const statusFiltered = statusFilter === "All" ? retailerScoped : retailerScoped.filter((s) => storeEffectiveStatus(s) === statusFilter);
   const filtered = !q ? statusFiltered : statusFiltered.filter((s) =>
-    [s.name, s.storeNumber, s.address, s.region, s.cluster, s.format, ...Object.values(s.attributes || {})].filter((x) => x !== undefined && x !== null && x !== "").join(" ").toLowerCase().includes(q)
+    [s.name, multiRetailer ? s.retailer : "", s.storeNumber, s.address, s.region, s.cluster, s.format, ...Object.values(s.attributes || {})].filter((x) => x !== undefined && x !== null && x !== "").join(" ").toLowerCase().includes(q)
   );
   const statusCounts = {};
-  stores.forEach((s) => { const st = storeEffectiveStatus(s); statusCounts[st] = (statusCounts[st] || 0) + 1; });
+  retailerScoped.forEach((s) => { const st = storeEffectiveStatus(s); statusCounts[st] = (statusCounts[st] || 0) + 1; });
   return (
     <div>
       <div className="flex items-center justify-between mb-4">
@@ -2819,16 +2944,31 @@ function StoreLibrary({ stores, storeSchema, onCreate, onUpdate, onDelete }) {
             </div>
           )}
           {stores.length > 0 && <ColumnMenu columns={columns} visible={visible} onToggle={toggle} label={viewMode === "list" ? "Columns" : "Card fields"} />}
+          <button className={btnGhost} onClick={() => downloadStoreTemplate(storeSchema, multiRetailer)}><Download size={14} /> Download Template</button>
+          <button className={btnGhost} disabled={importing} onClick={() => storeFileRef.current && storeFileRef.current.click()}>
+            <Upload size={14} /> {importing ? (importProgress && importProgress.total ? `Importing ${importProgress.current}/${importProgress.total}…` : "Reading file…") : "Upload Stores"}
+          </button>
+          <input ref={storeFileRef} type="file" accept=".xlsx,.xls,.csv" className="hidden" onChange={(e) => handleStoreFile(e.target.files[0])} />
           <button className={btnPrimary} onClick={() => setEditing("new")}><Plus size={14} /> New Store</button>
         </div>
       </div>
+
+      <label className="flex items-center gap-1.5 text-[11px] text-slate-500 mb-2 cursor-pointer" title="Columns in your file that aren't a store field or an existing attribute become new store attributes (text, number or Yes/No, guessed from the values)">
+        <input type="checkbox" className="accent-amber-500" checked={addColumns} onChange={(e) => setAddColumns(e.target.checked)} /> When uploading, add extra columns as new store attributes
+      </label>
+      {importStatus && (
+        <div className={`text-sm rounded-md px-3 py-2 mb-3 border ${importStatus.type === "ok" ? "bg-emerald-50 text-emerald-700 border-emerald-200" : importStatus.type === "warn" ? "bg-amber-50 text-amber-800 border-amber-200" : "bg-red-50 text-red-700 border-red-200"}`}>
+          <div className="flex items-start justify-between gap-2"><span>{importStatus.message}</span><button className="text-slate-400 hover:text-slate-600" onClick={() => setImportStatus(null)}><X size={14} /></button></div>
+          {importStatus.warnings && importStatus.warnings.length > 0 && <ul className="mt-1 text-xs list-disc pl-4 space-y-0.5">{importStatus.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul>}
+        </div>
+      )}
 
       {stores.length > 0 && (
         <div className="relative mb-3">
           <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
           <input
             className={inputCls + " pl-9"}
-            placeholder="Search by name, store #, address, or region…"
+            placeholder={multiRetailer ? "Search by name, retailer, store #, address, or region…" : "Search by name, store #, address, or region…"}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -2837,11 +2977,17 @@ function StoreLibrary({ stores, storeSchema, onCreate, onUpdate, onDelete }) {
 
       {stores.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 mb-4">
+          {multiRetailer && retailers.length > 0 && (
+            <select className="text-xs border border-slate-300 rounded-md px-2 py-1 bg-white text-slate-700 mr-1" value={retailerFilter} onChange={(e) => setRetailerFilter(e.target.value)} title="Show one retailer's stores">
+              <option value="All">All retailers</option>
+              {retailers.map((r) => <option key={r} value={r}>{r}</option>)}
+            </select>
+          )}
           <button
             onClick={() => setStatusFilter("All")}
             className={`text-xs rounded-full px-3 py-1 border font-medium ${statusFilter === "All" ? "bg-slate-800 border-slate-800 text-white" : "border-slate-300 text-slate-600 hover:bg-slate-50"}`}
           >
-            All ({stores.length})
+            All ({retailerScoped.length})
           </button>
           {STORE_STATUSES.map((st) => (
             <button
@@ -2857,7 +3003,7 @@ function StoreLibrary({ stores, storeSchema, onCreate, onUpdate, onDelete }) {
 
       {stores.length === 0 ? (
         <div className="text-sm text-slate-400 italic border border-dashed border-slate-300 rounded-lg p-8 text-center">
-          No stores yet. Add the stores you'll be assigning planograms to.
+          No stores yet. Add the stores you'll be assigning planograms to, or download the template, fill it in and upload it.
         </div>
       ) : filtered.length === 0 ? (
         <div className="text-sm text-slate-400 italic border border-dashed border-slate-300 rounded-lg p-8 text-center">
@@ -2902,6 +3048,7 @@ function StoreLibrary({ stores, storeSchema, onCreate, onUpdate, onDelete }) {
                 <div className="font-semibold text-sm text-slate-800">{s.name}</div>
                 <span className="text-[10px] uppercase tracking-wide bg-slate-100 text-slate-500 rounded px-1.5 py-0.5">{s.format}</span>
               </div>
+              {multiRetailer && s.retailer && <div className="text-xs text-slate-500 mt-0.5">{s.retailer}</div>}
               <div className="flex items-center gap-1.5 mt-1">
                 <span className={`text-[10px] uppercase tracking-wide rounded px-1.5 py-0.5 border ${STORE_STATUS_COLORS[storeEffectiveStatus(s)] || STORE_STATUS_COLORS.Live}`}>{storeEffectiveStatus(s)}</span>
                 <span className="text-xs text-slate-400 font-mono">#{s.storeNumber || "—"}</span>
@@ -2978,6 +3125,7 @@ const ANALYSIS_GROUP_OPTIONS = [
   { id: "brand", label: "Brand" },
   { id: "manufacturer", label: "Manufacturer" },
   { id: "store", label: "Store" },
+  { id: "retailer", label: "Retailer" },
   { id: "region", label: "Region" },
   { id: "format", label: "Store Format" },
 ];
@@ -3108,6 +3256,8 @@ function buildCategoryAnalysisRows(planograms, products, stores, performance, pr
     let key, label;
     if (groupField === "store") {
       label = store ? store.name : "Unknown Store"; key = row.storeId;
+    } else if (groupField === "retailer") {
+      label = store?.retailer || "(No Retailer)"; key = label;
     } else if (groupField === "region") {
       label = store?.region || "(No Region)"; key = label;
     } else if (groupField === "format") {
@@ -3339,6 +3489,7 @@ function AnalysisDrillDownView({ drillDown, products, performance, productSchema
 }
 
 function CategoryAnalysisModule({ products, planograms, stores, performance, productSchema }) {
+  const multiRetailer = useMultiRetailer();
   const [groupBy, setGroupBy] = useState("category");
   const [categoryFilter, setCategoryFilter] = useState("All");
   const [periodWeeks, setPeriodWeeks] = useState(13);
@@ -3416,7 +3567,7 @@ function CategoryAnalysisModule({ products, planograms, stores, performance, pro
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 mt-3">
-          {ANALYSIS_GROUP_OPTIONS.map((opt) => (
+          {ANALYSIS_GROUP_OPTIONS.filter((opt) => opt.id !== "retailer" || multiRetailer).map((opt) => (
             <button
               key={opt.id}
               onClick={() => setGroupBy(opt.id)}
@@ -3809,7 +3960,7 @@ function PerformanceModule({ products, performance, stores, productSchema, prima
     if (!file) return;
     setImporting(true); setImportStatus(null); setImportProgress({ current: 0, total: 0, phase: "reading" });
     try {
-      const { grouped, matchedRows, unmatchedRows, unmatchedStoreRows, unmatchedList } = await parsePerformanceWorkbook(file, products, stores, productSchema, primaryKeyField);
+      const { grouped, matchedRows, unmatchedRows, unmatchedStoreRows, unmatchedList, upcReport } = await parsePerformanceWorkbook(file, products, stores, productSchema, primaryKeyField);
       const productIds = Object.keys(grouped);
       if (productIds.length === 0) {
         const reason = unmatchedStoreRows > 0 && unmatchedRows === 0
@@ -3828,6 +3979,7 @@ function PerformanceModule({ products, performance, stores, productSchema, prima
         const parts = [];
         if (unmatchedRows > 0) parts.push(`${unmatchedRows} row${unmatchedRows !== 1 ? "s" : ""} skipped — no matching product or missing date${unmatchedList && unmatchedList.length ? ` (${unmatchedList.slice(0, 4).map((u) => `${u.label}: ${u.rows} rows, ${u.why}`).join("; ")}${unmatchedList.length > 4 ? `; and ${unmatchedList.length - 4} more` : ""})` : ""}`);
         if (unmatchedStoreRows > 0) parts.push(`${unmatchedStoreRows} row${unmatchedStoreRows !== 1 ? "s" : ""} skipped — no matching store`);
+        if (upcReport && upcReport.counts.repaired + upcReport.counts.ambiguous > 0) parts.push(`UPC check: ${upcReport.counts.repaired} code${upcReport.counts.repaired !== 1 ? "s" : ""} repaired${upcReport.counts.ambiguous ? `, ${upcReport.counts.ambiguous} could be read two ways (both tried; set Settings → UPC format to remove the doubt)` : ""}`);
         setImportStatus({
           type: "ok",
           message: `Loaded ${matchedRows} weekly row${matchedRows !== 1 ? "s" : ""} across ${productIds.length} product${productIds.length !== 1 ? "s" : ""}.` +
@@ -4323,9 +4475,9 @@ const HELP_SECTIONS = [
     id: "storeManagement",
     title: "Store Management",
     blocks: [
-      { type: "p", text: "A store record holds **Name**, **Store Number**, **Address**, **Region**, **Format** (Supercenter, Standard Grocery, Express, Fuel & Convenience, or Warehouse), **Square Footage**, and **Status**." },
+      { type: "p", text: "A store record holds **Name**, **Retailer** (shown only after you turn on **Settings → Retailers → This Tandom serves multiple retailers**; the Store Library, Store Assistant, Assortment, Analysis and Reset Impact can then filter or group by retailer), **Store Number**, **Address**, **Region**, **Format** (Supercenter, Standard Grocery, Express, Fuel & Convenience, or Warehouse), **Square Footage**, and **Status**." },
       { type: "p", text: "**Status** is the store's own operating status — separate from a planogram's Live/Pending lifecycle, which is about a layout, not the store itself. Options are **Live**, **Inactive**, **Pending**, **Closed**, and **Remodel**. A row of filter chips above the store list (All plus each status, with counts) narrows the list to just that status; a store saved before this field existed is treated as Live until you set it." },
-      { type: "p", text: "Stores get linked to a planogram through an \"Assign Stores\" action on the planogram — that assignment is what makes a planogram appear in a given store's Store Assistant. The Store Library uses the same Grid/List and search pattern as Fixtures." },
+      { type: "p", text: "Stores get linked to a planogram through an \"Assign Stores\" action on the planogram — that assignment is what makes a planogram appear in a given store's Store Assistant. The Store Library uses the same Grid/List and search pattern as Fixtures. **Download Template** and **Upload Stores** load many stores at once from Excel or CSV: stores already in the library are matched on Store Number (then Name) and updated, blank cells never erase anything, and extra columns can be added as new store attributes." },
     ],
   },
   {
@@ -4389,6 +4541,7 @@ const HELP_SECTIONS = [
         "**Image Repository** — auto-match product images from your own server/CDN by UPC or SKU.",
         "**Web Image Lookup (Retailer CDN)** — auto-match product images from a retailer's public image CDN, as a fallback when the Repository has nothing.",
         "**Product Attribute Fields** and **Fixture Attribute Fields** — define the custom attribute schema used throughout the product and fixture forms, columns, and templates.",
+        "**UPC format** — retailers write UPCs as 10, 11, 12, 13 or 14 digits, with or without the check digit or leading zero. Tandom compares them in one standard 14-digit form (and maps a case-level code back to its item), so they find the same product in imports, photo and PDF planograms and image lookup. Choose how your files are written to remove any guessing, or leave it on automatic. The panel also lists library UPCs that fail the check digit or could be read two ways.",
       ] },
     ],
   },
@@ -10949,7 +11102,12 @@ function ModeSwitcher({ current, onSwitch, canAssort, vertical, nav }) {
 
 function StoreSelectorScreen({ stores, onSelectStore, onExitToPlanner, onSignOut }) {
   const [query, setQuery] = useState("");
-  const filtered = stores.filter((s) => (s.name + " " + (s.storeNumber || "")).toLowerCase().includes(query.toLowerCase()));
+  const multiRetailer = useMultiRetailer();
+  const [retailer, setRetailer] = useState("All");
+  const retailers = React.useMemo(() => (multiRetailer ? [...new Set((stores || []).map((s) => (s.retailer || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b)) : []), [stores, multiRetailer]);
+  const filtered = stores
+    .filter((s) => retailer === "All" || (s.retailer || "") === retailer)
+    .filter((s) => ((s.name || "") + " " + (s.storeNumber || "") + " " + (multiRetailer ? s.retailer || "" : "")).toLowerCase().includes(query.toLowerCase()));
   return (
     <div className="min-h-screen bg-slate-100 flex items-center justify-center p-6">
       <div className="max-w-md w-full bg-white border border-slate-200 rounded-lg p-6">
@@ -10958,12 +11116,18 @@ function StoreSelectorScreen({ stores, onSelectStore, onExitToPlanner, onSignOut
           <span className="font-bold text-slate-800">Store Assistant</span>
         </div>
         <p className="text-sm text-slate-500 mb-4">Select your store to see what needs to be executed.</p>
+        {retailers.length > 1 && (
+          <select className={inputCls + " mb-2"} value={retailer} onChange={(e) => setRetailer(e.target.value)} aria-label="Retailer">
+            <option value="All">All retailers</option>
+            {retailers.map((r) => <option key={r} value={r}>{r}</option>)}
+          </select>
+        )}
         <input className={inputCls + " mb-3"} placeholder="Search stores…" value={query} onChange={(e) => setQuery(e.target.value)} autoFocus />
         <div className="max-h-80 overflow-y-auto space-y-1.5">
           {filtered.map((s) => (
             <button key={s.id} onClick={() => onSelectStore(s.id)} className="w-full text-left border border-slate-200 rounded-lg px-3 py-2 hover:border-amber-400 hover:bg-amber-50/50">
               <div className="font-medium text-sm text-slate-800">{s.name}</div>
-              <div className="text-xs text-slate-400">#{s.storeNumber || "—"}{s.address ? ` · ${s.address}` : ""}</div>
+              <div className="text-xs text-slate-400">{retailers.length > 1 && s.retailer ? `${s.retailer} · ` : ""}#{s.storeNumber || "—"}{s.address ? ` · ${s.address}` : ""}</div>
             </button>
           ))}
           {filtered.length === 0 && (
@@ -10982,6 +11146,7 @@ function StoreSelectorScreen({ stores, onSelectStore, onExitToPlanner, onSignOut
 const STORE_EXECUTION_STATUS_ORDER = ["new", "reviewed", "in_progress", "partially_completed", "completed", "rejected"];
 
 function MyStoreView({ store, planograms }) {
+  const multiRetailer = useMultiRetailer();
   const [query, setQuery] = useState("");
   const [sortKey, setSortKey] = useState("eventDate");
   const [sortDir, setSortDir] = useState("asc");
@@ -11055,6 +11220,12 @@ function MyStoreView({ store, planograms }) {
     <div>
       <h2 className="text-lg font-bold text-slate-800 mb-4">My Store</h2>
       <div className="bg-white border border-slate-200 rounded-lg px-5 py-3 mb-6 flex flex-wrap items-center gap-x-8 gap-y-2">
+        {multiRetailer && store.retailer && (
+          <div>
+            <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wide">Retailer</div>
+            <div className="text-sm text-slate-800 whitespace-nowrap">{store.retailer}</div>
+          </div>
+        )}
         <div>
           <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wide">Store Name</div>
           <div className="text-sm text-slate-800 font-medium whitespace-nowrap">{store.name}</div>
@@ -12299,6 +12470,7 @@ const STORE_ASSISTANT_NAV = [
 
 function StoreAssistantModule({ complianceSettings, onSubmitCompliancePhoto, onReviewCompliance, onDisputeCompliance, onRecheckCompliance, productSchema, onToggleOrdered, onSwitchMode, canAssort, isRegional, lockedStore, onSignOut, stores, planograms, products, fixtures, selectedStoreId, onSelectStore, onExitToPlanner, onSetExecutionStatus, onCompleteExecution, onMarkReviewed, onToggleItemCheck, onAddIssue, onAddPhoto, onDeletePhoto, onAddTask, onUpdateTask, onDeleteTask, onTaskSynced, taskTypes, onUpdateTaskTypes }) {
   const [section, setSection] = useState("myActivities");
+  const multiRetailer = useMultiRetailer();
   const store = stores.find((s) => s.id === selectedStoreId);
 
   if (!store) {
@@ -12326,6 +12498,7 @@ function StoreAssistantModule({ complianceSettings, onSubmitCompliancePhoto, onR
         </nav>
         <div className="px-4 py-3 border-t border-slate-800 space-y-2">
           <div className="text-xs">
+            {multiRetailer && store.retailer && <div className="text-[10px] uppercase tracking-wide text-amber-400/90 mb-0.5">{store.retailer}</div>}
             <div className="font-semibold text-slate-200">{store.name}</div>
             <div className="text-slate-400">#{store.storeNumber || "—"}</div>
           </div>
@@ -12987,6 +13160,7 @@ function ImpactRowsTable({ impact, metricId }) {
 }
 
 function ResetImpactModule({ planograms, stores, storeSchema, planogramSchema }) {
+  const multiRetailer = useMultiRetailer();
   const [state, setState] = useState({ status: "loading", rows: [], error: "" });
   const [measuring, setMeasuring] = useState(false);
   const [message, setMessage] = useState(null); // {type: "ok"|"error", text}
@@ -12997,7 +13171,7 @@ function ResetImpactModule({ planograms, stores, storeSchema, planogramSchema })
   const [preWeeks, setPreWeeks] = useState(8);
   const [postWeeks, setPostWeeks] = useState(8);
   const [expanded, setExpanded] = useState(null);
-  const impactDims = React.useMemo(() => [...IMPACT_DIMENSIONS, ...(storeSchema || []).map((f) => ({ id: `sattr:${f.id}`, label: `Store: ${f.label}` })), ...(planogramSchema || []).map((f) => ({ id: `pattr:${f.id}`, label: `Planogram: ${f.label}` }))], [storeSchema, planogramSchema]);
+  const impactDims = React.useMemo(() => [...IMPACT_DIMENSIONS.filter((d) => d.id !== "retailer" || multiRetailer), ...(storeSchema || []).map((f) => ({ id: `sattr:${f.id}`, label: `Store: ${f.label}` })), ...(planogramSchema || []).map((f) => ({ id: `pattr:${f.id}`, label: `Planogram: ${f.label}` }))], [storeSchema, planogramSchema, multiRetailer]);
   const impactLookup = React.useMemo(() => ({ stores: stores || [], planograms: planograms || [], fields: Object.fromEntries([...(storeSchema || []).map((f) => [`sattr:${f.id}`, f.label]), ...(planogramSchema || []).map((f) => [`pattr:${f.id}`, f.label])]) }), [stores, planograms, storeSchema, planogramSchema]);
 
   const load = useCallback(async () => {
@@ -13452,6 +13626,7 @@ function AssortSelect({ value, onChange, children, className = "" }) {
 }
 
 function AssortmentFilterBar({ cfg, setCfg, categories, stores, storeSchema, planogramSchema, planograms }) {
+  const multiRetailer = useMultiRetailer();
   const opts = React.useMemo(() => scopeOptions(stores, storeSchema), [stores, storeSchema]);
   const set = (patch) => setCfg((c) => ({ ...c, ...patch }));
   const scopeValues = cfg.scope.type === "store" ? stores.map((s) => ({ v: s.id, l: s.name })).sort((a, b) => a.l.localeCompare(b.l))
@@ -13477,6 +13652,7 @@ function AssortmentFilterBar({ cfg, setCfg, categories, stores, storeSchema, pla
             else set({ scope: { type: v, value: "" } });
           }}>
             <option value="all">All stores</option>
+            {multiRetailer && <option value="retailer">A retailer</option>}
             <option value="region">A region</option>
             <option value="cluster">A store cluster</option>
             <option value="format">A store format</option>
@@ -13647,6 +13823,7 @@ function SegmentsView({ ctx, tree, cfg, setCfg, productSchema }) {
 // ---- Slow movers ---------------------------------------------------------------------------------------------
 
 function SlowMoversView({ ctx, cfg, setCfg, segLabel, storeSchema }) {
+  const multiRetailer = useMultiRetailer();
   const [showAll, setShowAll] = useState(false);
   const [onlyFlagged, setOnlyFlagged] = useState(false);
   const result = React.useMemo(() => slowMovers(ctx, { groupBy: cfg.groupBy }), [ctx, cfg.groupBy]);
@@ -13660,7 +13837,7 @@ function SlowMoversView({ ctx, cfg, setCfg, segLabel, storeSchema }) {
         <span className="text-xs text-slate-500">Slowest first by units per store per week. The bottom quarter (at or under {result.slowThreshold}) is flagged.</span>
         <label className="text-xs text-slate-500 flex items-center gap-1.5 ml-auto">Compare across
           <AssortSelect value={cfg.groupBy} onChange={(groupBy) => setCfg((c) => ({ ...c, groupBy }))}>
-            <option value="none">Nothing</option><option value="region">Regions</option><option value="cluster">Clusters</option><option value="format">Formats</option><option value="store">Stores</option>
+            <option value="none">Nothing</option>{multiRetailer && <option value="retailer">Retailers</option>}<option value="region">Regions</option><option value="cluster">Clusters</option><option value="format">Formats</option><option value="store">Stores</option>
             {(storeSchema || []).map((f) => <option key={f.id} value={`storeAttr:${f.id}`}>By {f.label}</option>)}
           </AssortSelect>
         </label>
@@ -14291,6 +14468,7 @@ const PLAN_STATUS_CLS = {
 };
 
 function PlanDetail({ plan, seq, onOpenPlan, events = [], onApplyEvent, planograms, products, fixtures, performance, dosTargets, stores, productSchema, segmentFieldIds, assumptions, canEdit, onSave, onDelete, onClose, onOpenProposal, onDrafted }) {
+  const multiRetailer = useMultiRetailer();
   const [draft, setDraft] = useState(plan);
   const [maxMoves, setMaxMoves] = useState(5);
   const [pack, setPack] = useState(() => ({ preparedBy: readLocalJSON("assortPackPreparedBy", ""), preparedFor: "", hideRemovedNames: false, notes: "", groupBy: "format" }));
@@ -14474,7 +14652,7 @@ function PlanDetail({ plan, seq, onOpenPlan, events = [], onApplyEvent, planogra
           <div><label className={labelCls}>Prepared by</label><input className={inputCls + " w-48 text-xs py-1"} value={pack.preparedBy} onChange={(e) => setPack({ ...pack, preparedBy: e.target.value })} placeholder="Your company" /></div>
           <div><label className={labelCls}>Prepared for</label><input className={inputCls + " w-48 text-xs py-1"} value={pack.preparedFor} onChange={(e) => setPack({ ...pack, preparedFor: e.target.value })} placeholder="Buyer / retailer" /></div>
           <div><label className={labelCls}>Group stores by</label>
-            <select className={inputCls + " w-auto text-xs py-1"} value={pack.groupBy} onChange={(e) => setPack({ ...pack, groupBy: e.target.value })}><option value="format">Format</option><option value="region">Region</option><option value="cluster">Cluster</option></select></div>
+            <select className={inputCls + " w-auto text-xs py-1"} value={pack.groupBy} onChange={(e) => setPack({ ...pack, groupBy: e.target.value })}><option value="format">Format</option>{multiRetailer && <option value="retailer">Retailer</option>}<option value="region">Region</option><option value="cluster">Cluster</option></select></div>
           <label className="text-xs text-slate-600 flex items-center gap-1.5 pb-1.5" title="Items removed to make room show as 'Item on the same shelf' with their sales rate only"><input type="checkbox" className="accent-amber-500" checked={pack.hideRemovedNames} onChange={(e) => setPack({ ...pack, hideRemovedNames: e.target.checked })} /> Hide names of items removed</label>
         </div>
         <div><label className={labelCls}>Note for the execution slide (optional)</label><input className={inputCls + " text-xs py-1"} value={pack.notes} onChange={(e) => setPack({ ...pack, notes: e.target.value })} placeholder="e.g. Store communication goes out two weeks before the set date" /></div>
@@ -15006,6 +15184,8 @@ function AppContent({ session }) {
   const [eventTypes, setEventTypes] = useState(DEFAULT_EVENT_TYPES); // customizable event type list
   const [taskTypes, setTaskTypes] = useState(DEFAULT_TASK_TYPES); // customizable Store Assistant task type list
   const [resetThresholds, setResetThresholds] = useState([]); // [{category, low, high}] — Reset Drafting Agent's Sales/Space Index bounds, per planogram category
+  const multiRetailer = useMultiRetailer(); // Settings → Retailers
+  const [upcStyle, setUpcStyle] = useState("auto"); // Settings → UPC format
   const [photoPlanogramSettings, setPhotoPlanogramSettings] = useState({ placeholderDims: { ...DEFAULT_PLACEHOLDER_DIMS } }); // size of the "?" box that stands in for an unknown item
   const [complianceSettings, setComplianceSettings] = useState(() => mergeComplianceSettings(null)); // photo compliance weights, pass marks, task timing (see supabase/functions/_shared/compliance.js)
   const [laborSettings, setLaborSettings] = useState(() => mergeLaborSettings(null)); // reset labor standards, weekly capacity and labor pools (see src/lib/labor.js)
@@ -15044,7 +15224,7 @@ function AppContent({ session }) {
 
     (async () => {
       try {
-        const [pSchema, fSchema, pogSchema, storeSch, pkField, imgRepo, upcLk, capWarn, prods, fixs, pogs, perf, strs, savedMode, savedStoreId, savedEvents, savedEventTypes, savedTaskTypes, savedResetThresholds, savedDosTargets, savedLabor, savedCompliance, savedPhotoPlano] = await Promise.all([
+        const [pSchema, fSchema, pogSchema, storeSch, pkField, imgRepo, upcLk, capWarn, prods, fixs, pogs, perf, strs, savedMode, savedStoreId, savedEvents, savedEventTypes, savedTaskTypes, savedResetThresholds, savedDosTargets, savedLabor, savedCompliance, savedPhotoPlano, savedMultiRetailer, savedUpcStyle] = await Promise.all([
           safeGet("schema:product"),
           safeGet("schema:fixture"),
           safeGet("schema:planogram"),
@@ -15068,6 +15248,8 @@ function AppContent({ session }) {
           safeGet("schema:laborSettings"),
           safeGet("schema:complianceSettings"),
           safeGet("schema:photoPlanogram"),
+          safeGet("schema:multiRetailer"),
+          safeGet("schema:upcFormat"),
         ]);
         if (settled) return; // the timeout already fired and the app moved on — don't clobber state after the fact
         if (pSchema) setProductSchema(JSON.parse(pSchema));
@@ -15088,6 +15270,8 @@ function AppContent({ session }) {
         if (savedDosTargets) setDosTargets(JSON.parse(savedDosTargets));
         if (savedLabor) setLaborSettings(mergeLaborSettings(JSON.parse(savedLabor)));
         if (savedCompliance) setComplianceSettings(mergeComplianceSettings(JSON.parse(savedCompliance)));
+        if (savedUpcStyle && UPC_STYLES.includes(savedUpcStyle)) { setUpcStyleSetting(savedUpcStyle); setUpcStyle(savedUpcStyle); }
+        if (savedMultiRetailer !== null && savedMultiRetailer !== undefined) setMultiRetailerFlag(savedMultiRetailer === "true");
         if (savedPhotoPlano) { try { const v = JSON.parse(savedPhotoPlano); setPhotoPlanogramSettings({ placeholderDims: { ...DEFAULT_PLACEHOLDER_DIMS, ...(v.placeholderDims || {}) } }); } catch { /* keep defaults */ } }
         setProducts(prods);
         setFixtures(fixs);
@@ -15279,6 +15463,15 @@ function AppContent({ session }) {
   const updateDosTargets = (next) => {
     setDosTargets(next);
     safeSet("schema:dosTargets", JSON.stringify(next));
+  };
+  const updateUpcStyle = (v) => {
+    setUpcStyleSetting(v);
+    setUpcStyle(UPC_STYLES.includes(v) ? v : "auto");
+    safeSet("schema:upcFormat", UPC_STYLES.includes(v) ? v : "auto");
+  };
+  const updateMultiRetailer = (on) => {
+    setMultiRetailerFlag(on);
+    safeSet("schema:multiRetailer", String(!!on));
   };
   const updatePhotoPlanogramSettings = (next) => {
     setPhotoPlanogramSettings(next);
@@ -16001,6 +16194,7 @@ function AppContent({ session }) {
             onCreate={createStore}
             onUpdate={updateStoreEntity}
             onDelete={deleteStoreEntity}
+            onUpdateStoreSchema={updateStoreSchema}
           />
         ) : tab === "performance" ? (
           <PerformanceModule
@@ -16266,6 +16460,53 @@ function AppContent({ session }) {
                 ))}
               </div>
               <p className="text-[11px] text-slate-400 mt-1.5">Applies to planograms created from now on. Existing <span className="font-semibold">?</span> boxes keep their size.</p>
+            </div>
+
+            <div className="bg-white rounded-lg border border-slate-200 p-4 mt-6">
+              <h3 className="text-sm font-semibold text-slate-800 mb-1 flex items-center gap-1.5"><Store size={15} className="text-amber-500" /> Retailers</h3>
+              <p className="text-xs text-slate-500 mb-3">Turn this on when one Tandom serves more than one retailer. Stores then carry a <span className="font-semibold">Retailer</span>, and you can filter and group by it.</p>
+              <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                <input type="checkbox" className="accent-amber-500 w-4 h-4" checked={multiRetailer} onChange={(e) => updateMultiRetailer(e.target.checked)} />
+                This Tandom serves multiple retailers
+              </label>
+              {multiRetailer && (() => {
+                const names = [...new Set(stores.map((x) => (x.retailer || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+                const missing = stores.filter((x) => !(x.retailer || "").trim()).length;
+                return (
+                  <div className="text-xs text-slate-500 mt-2 space-y-1">
+                    <div>{names.length ? `${names.length} retailer${names.length !== 1 ? "s" : ""}: ${names.join(", ")}` : "No retailers entered yet. Set one on each store in the Stores tab."}</div>
+                    {missing > 0 && names.length > 0 && <div className="text-amber-700">{missing} store{missing !== 1 ? "s have" : " has"} no retailer yet.</div>}
+                  </div>
+                );
+              })()}
+              <p className="text-[11px] text-slate-400 mt-2">Turning it off hides the Retailer field, filters and groupings. Retailer names already entered are kept. This is a label for filtering: products, planograms and user access are still shared.</p>
+            </div>
+
+            <div className="bg-white rounded-lg border border-slate-200 p-4 mt-6">
+              <h3 className="text-sm font-semibold text-slate-800 mb-1 flex items-center gap-1.5"><Search size={15} className="text-amber-500" /> UPC format</h3>
+              <p className="text-xs text-slate-500 mb-3">Retailers write UPCs differently: 10, 11, 12 or 13 digits, with or without the check digit, sometimes with the leading zero lost in a spreadsheet. Tandom compares them in one standard 14-digit form, so these all find the same product. If your files are consistent, say how, and nothing has to be guessed.</p>
+              <select className={inputCls + " max-w-md"} value={upcStyle} onChange={(e) => updateUpcStyle(e.target.value)}>
+                {UPC_STYLES.map((k) => <option key={k} value={k}>{UPC_STYLE_LABELS[k]}</option>)}
+              </select>
+              {(() => {
+                const withUpc = products.map((x) => ({ name: x.name, raw: getAttrByLabel(x, productSchema, ["upc"]) })).filter((x) => x.raw);
+                if (withUpc.length === 0) return <p className="text-xs text-slate-400 mt-3">No product has a UPC yet.</p>;
+                const rep = summarizeUpcs(withUpc.map((x) => x.raw), { style: upcStyle });
+                const probs = withUpc.map((x) => ({ ...x, c: canonicalizeUpc(x.raw, { style: rep.style }) })).filter((x) => x.c.confidence === "invalid" || x.c.confidence === "ambiguous");
+                const c = rep.counts;
+                return (
+                  <div className="mt-3 text-xs text-slate-600">
+                    <div>Your product library: <span className="font-semibold text-emerald-700">{c.valid} valid</span>{c.repaired > 0 && <>, <span className="font-semibold">{c.repaired} repaired</span></>}{c.ambiguous > 0 && <>, <span className="font-semibold text-amber-700">{c.ambiguous} could be read two ways</span></>}{c.invalid > 0 && <>, <span className="font-semibold text-red-600">{c.invalid} not a valid UPC</span></>}.</div>
+                    {probs.length > 0 && (
+                      <ul className="mt-1.5 space-y-0.5 max-h-40 overflow-y-auto">
+                        {probs.slice(0, 20).map((x, i) => <li key={i}><span className="font-mono">{x.raw}</span> <span className="text-slate-400">· {x.name} · {x.c.how || x.c.confidence}</span></li>)}
+                        {probs.length > 20 && <li className="text-slate-400">and {probs.length - 20} more</li>}
+                      </ul>
+                    )}
+                  </div>
+                );
+              })()}
+              <p className="text-[11px] text-slate-400 mt-2">Applies to product and performance imports, photo and PDF planograms, and image lookup. Codes that can't be a UPC (a retailer's own item numbers) are kept as item codes and matched on the SKU column.</p>
             </div>
           </div>
         )}

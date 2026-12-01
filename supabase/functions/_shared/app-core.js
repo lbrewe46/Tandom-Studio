@@ -187,6 +187,7 @@ function rollupImpactRows(rows, label = "All stores") {
 
 
 const IMPACT_DIMENSIONS = [
+  { id: "retailer", label: "Retailer" },
   { id: "region", label: "Region" },
   { id: "store", label: "Store" },
   { id: "category", label: "Category" },
@@ -215,7 +216,7 @@ function rollupResetImpact(impacts, dimension, lookup) {
       if (r.status !== "measured") return;
       const attrDim = typeof dimension === "string" && /^[sp]attr:/.test(dimension);
       const label = attrDim ? (dimension[0] === "s" ? attrLabel(storesById[r.storeId], dimension.slice(6)) : attrLabel(planogramsById[imp.planogramId], dimension.slice(6))) || `(No ${(lookup && lookup.fields && lookup.fields[dimension]) || "value"})` : ({
-        region: r.region, store: `${r.storeName}${r.storeNumber ? ` (#${r.storeNumber})` : ""}`, format: r.format,
+        retailer: r.retailer, region: r.region, store: `${r.storeName}${r.storeNumber ? ` (#${r.storeNumber})` : ""}`, format: r.format,
         category: imp.planogram.category, department: imp.planogram.department, cluster: imp.planogram.cluster, planogram: imp.planogram.name,
       }[dimension]) || `(No ${(IMPACT_DIMENSIONS.find((d) => d.id === dimension) || {}).label || dimension})`;
       if (!groups.has(label)) groups.set(label, []);
@@ -551,9 +552,9 @@ const HELP_SECTIONS = [
     id: "storeManagement",
     title: "Store Management",
     blocks: [
-      { type: "p", text: "A store record holds **Name**, **Store Number**, **Address**, **Region**, **Format** (Supercenter, Standard Grocery, Express, Fuel & Convenience, or Warehouse), **Square Footage**, and **Status**." },
+      { type: "p", text: "A store record holds **Name**, **Retailer** (shown only after you turn on **Settings → Retailers → This Tandom serves multiple retailers**; the Store Library, Store Assistant, Assortment, Analysis and Reset Impact can then filter or group by retailer), **Store Number**, **Address**, **Region**, **Format** (Supercenter, Standard Grocery, Express, Fuel & Convenience, or Warehouse), **Square Footage**, and **Status**." },
       { type: "p", text: "**Status** is the store's own operating status — separate from a planogram's Live/Pending lifecycle, which is about a layout, not the store itself. Options are **Live**, **Inactive**, **Pending**, **Closed**, and **Remodel**. A row of filter chips above the store list (All plus each status, with counts) narrows the list to just that status; a store saved before this field existed is treated as Live until you set it." },
-      { type: "p", text: "Stores get linked to a planogram through an \"Assign Stores\" action on the planogram — that assignment is what makes a planogram appear in a given store's Store Assistant. The Store Library uses the same Grid/List and search pattern as Fixtures." },
+      { type: "p", text: "Stores get linked to a planogram through an \"Assign Stores\" action on the planogram — that assignment is what makes a planogram appear in a given store's Store Assistant. The Store Library uses the same Grid/List and search pattern as Fixtures. **Download Template** and **Upload Stores** load many stores at once from Excel or CSV: stores already in the library are matched on Store Number (then Name) and updated, blank cells never erase anything, and extra columns can be added as new store attributes." },
     ],
   },
   {
@@ -617,6 +618,7 @@ const HELP_SECTIONS = [
         "**Image Repository** — auto-match product images from your own server/CDN by UPC or SKU.",
         "**Web Image Lookup (Retailer CDN)** — auto-match product images from a retailer's public image CDN, as a fallback when the Repository has nothing.",
         "**Product Attribute Fields** and **Fixture Attribute Fields** — define the custom attribute schema used throughout the product and fixture forms, columns, and templates.",
+        "**UPC format** — retailers write UPCs as 10, 11, 12, 13 or 14 digits, with or without the check digit or leading zero. Tandom compares them in one standard 14-digit form (and maps a case-level code back to its item), so they find the same product in imports, photo and PDF planograms and image lookup. Choose how your files are written to remove any guessing, or leave it on automatic. The panel also lists library UPCs that fail the check digit or could be read two ways.",
       ] },
     ],
   },

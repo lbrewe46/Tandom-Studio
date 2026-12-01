@@ -80,4 +80,13 @@ test("too-wide shelves and too-tall stacks are reported, and the height is raise
   assert.ok(r.warnings.some((w) => /need 60 in but the section is 48/.test(w)));
   assert.ok(r.warnings.some((w) => /height was raised/.test(w))); assert.ok(r.planogram.dims.h > 8);
 });
+test("UPC matches however the code is written (10 to 14 digits, with or without check digit)", () => {
+  const lib = [{ id: "U", name: "Some Cereal", upc: "012345678905", dims: { w: 5, h: 6, d: 8 } }, { id: "V", name: "Other Cereal", upc: "4006381333931", dims: { w: 5, h: 6, d: 8 } }];
+  for (const printed of ["012345678905", "12345678905", "0012345678905", "00012345678905", "0-12345-67890-5"]) assert.equal(matchItem({ upc: printed }, lib).productId, "U", printed);
+  assert.equal(matchItem({ upc: "4006381333931" }, lib).productId, "V");
+  // case-level GTIN-14 (indicator 1) of the same item
+  assert.equal(matchItem({ upc: "10012345678902" }, lib).productId, "U");
+  // a code with a bad check digit still falls back to the old digit comparison
+  assert.equal(matchItem({ upc: "003700002001" }, products).productId, "A");
+});
 console.log(passed + " passed");

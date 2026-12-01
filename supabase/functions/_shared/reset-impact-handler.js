@@ -63,7 +63,7 @@ export async function handleResetImpact(req, db) {
     const allPlanograms = planogramRows.map((r) => ({ ...r.data, id: r.id }));
     const products = productRows.map((r) => ({ ...r.data, id: r.id }));
     const performance = Object.fromEntries(perfRows.map((r) => [r.id, r.data?.records || []]));
-    const stores = storeRows.map((r) => (r.data ? { id: r.id, name: r.data.name, storeNumber: r.data.storeNumber, region: r.data.region, format: r.data.format } : { id: r.id, name: r.name, storeNumber: r.storeNumber, region: r.region, format: r.format }));
+    const stores = storeRows.map((r) => (r.data ? { id: r.id, name: r.data.name, storeNumber: r.data.storeNumber, retailer: r.data.retailer, region: r.data.region, format: r.data.format } : { id: r.id, name: r.name, storeNumber: r.storeNumber, retailer: r.retailer, region: r.region, format: r.format }));
     const latestISO = getLatestWeekEnding(performance);
 
     const targets = wantAll

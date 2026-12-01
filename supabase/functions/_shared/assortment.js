@@ -41,7 +41,7 @@ const mean = (xs) => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : 0)
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
 
 // "storeAttr" looks at the stores whose user-defined attribute (scope.fieldId) equals scope.value.
-export const SCOPE_TYPES = ["all", "region", "cluster", "format", "store", "storeAttr"];
+export const SCOPE_TYPES = ["all", "retailer", "region", "cluster", "format", "store", "storeAttr"];
 const attrText = (entity, fieldId) => { const v = entity?.attributes?.[fieldId]; return v === undefined || v === null ? "" : String(v).trim(); };
 
 // Stores in the chosen scope. `includeChain` says whether Performance rows with no store (chain-level or
@@ -51,6 +51,7 @@ export function resolveScope(stores, scope = { type: "all" }) {
   const value = scope?.value;
   const pick = (s) => {
     if (type === "all") return true;
+    if (type === "retailer") return (s.retailer || "") === value;
     if (type === "region") return (s.region || "") === value;
     if (type === "cluster") return (s.cluster || "") === value;
     if (type === "format") return (s.format || "") === value;
@@ -58,7 +59,7 @@ export function resolveScope(stores, scope = { type: "all" }) {
     return s.id === value;
   };
   const list = (stores || []).filter(pick);
-  const label = type === "all" ? "All stores" : type === "store" ? (list[0]?.name || "Store") : type === "storeAttr" ? `${scope.fieldLabel || "Store attribute"}: ${value}` : `${{ region: "Region", cluster: "Cluster", format: "Format" }[type]}: ${value}`;
+  const label = type === "all" ? "All stores" : type === "store" ? (list[0]?.name || "Store") : type === "storeAttr" ? `${scope.fieldLabel || "Store attribute"}: ${value}` : `${{ retailer: "Retailer", region: "Region", cluster: "Cluster", format: "Format" }[type]}: ${value}`;
   return { type, value, fieldId: scope.fieldId, storeIds: new Set(list.map((s) => s.id)), includeChain: type === "all", label };
 }
 
@@ -69,7 +70,7 @@ export function scopeOptions(stores, storeSchema = []) {
   (storeSchema || []).forEach((f) => {
     attrs[f.id] = [...new Set((stores || []).map((s) => attrText(s, f.id)).filter(Boolean))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
   });
-  return { region: uniq("region"), cluster: uniq("cluster"), format: uniq("format"), attrs };
+  return { retailer: uniq("retailer"), region: uniq("region"), cluster: uniq("cluster"), format: uniq("format"), attrs };
 }
 
 export function segmentValue(product, fieldId) {
@@ -259,7 +260,7 @@ export function findSegment(tree, path) {
 
 const quantile = (sorted, q) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : 0);
 
-// Items ranked slowest first by units per store per week. groupBy ("region" | "cluster" | "format" | "store")
+// Items ranked slowest first by units per store per week. groupBy ("retailer" | "region" | "cluster" | "format" | "store")
 // also ranks each item inside every group of the scope: `slowIn` of `groups` says how widely it is slow.
 export function slowMovers(ctx, { groupBy = "none" } = {}) {
   const rows = ctx.items.filter((r) => r.product);
@@ -268,7 +269,7 @@ export function slowMovers(ctx, { groupBy = "none" } = {}) {
 
   let groups = [];
   const attrGroup = typeof groupBy === "string" && groupBy.startsWith("storeAttr:") ? groupBy.slice(10) : null;
-  if (attrGroup || ["region", "cluster", "format", "store"].includes(groupBy)) {
+  if (attrGroup || ["retailer", "region", "cluster", "format", "store"].includes(groupBy)) {
     const byKey = new Map();
     (ctx.data.stores || []).filter((s) => ctx.scope.storeIds.has(s.id)).forEach((s) => {
       const key = groupBy === "store" ? s.id : attrGroup ? attrText(s, attrGroup) || "(none)" : (s[groupBy] || "").trim() || "(none)";

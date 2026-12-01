@@ -46,6 +46,13 @@ test("prior-period and year-ago windows", () => {
   assert.equal(w.cur.end, LATEST); assert.equal(w.base.end, addDaysISO(w.cur.start, -1));
   assert.equal(windowsFor(perf, 13, "yoy").base.end, addDaysISO(LATEST, -364));
 });
+test("scope by retailer; blank retailer matches nothing", () => {
+  const multi = [{ id: "a", name: "A", retailer: "Acme" }, { id: "b", name: "B", retailer: "Bolt" }, { id: "c", name: "C", retailer: "Acme" }, { id: "d", name: "D" }];
+  assert.deepEqual([...resolveScope(multi, { type: "retailer", value: "Acme" }).storeIds].sort(), ["a", "c"]);
+  assert.equal(resolveScope(multi, { type: "retailer", value: "Acme" }).label, "Retailer: Acme");
+  assert.equal(resolveScope(multi, { type: "retailer", value: "Acme" }).includeChain, false);
+  assert.deepEqual(scopeOptions(multi).retailer, ["Acme", "Bolt"]);
+});
 test("scope by region/cluster/format/store; chain rows only count for all stores", () => {
   assert.deepEqual([...resolveScope(stores, { type: "region", value: "West" }).storeIds], ["s2"]);
   assert.deepEqual([...resolveScope(stores, { type: "cluster", value: "Urban" }).storeIds], ["s1"]);

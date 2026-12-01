@@ -290,3 +290,8 @@ Stores upload a photo of each planogram section (Store Assistant → Photo Colle
 ## Create a planogram from photos or a PDF
 
 Planograms → **Create from photos or PDF**. Upload photos and/or a planogram PDF (up to 20 pages, about 10 MB) in left-to-right order. The `planogram-from-photo` Edge Function reads each one into sections, shelves and items; the app matches items to the Product Library (UPC, then name) and shows a draft screen to review. **Create planogram** then builds a Work-in-Progress planogram using Product Library dimensions. Unmatched items become **?** boxes (one shared placeholder product with `isPlaceholder: true`, size set in Settings → Planograms from Photos); they can be swapped for a real product from the placement inspector and are excluded from sales, space and order analysis. Needs `ANTHROPIC_API_KEY`, the latest `schema.sql`, and `supabase functions deploy planogram-from-photo`.
+
+
+## UPC formats
+
+`supabase/functions/_shared/gtin.js` turns any UPC/EAN/GTIN (8 to 14 digits, with or without the check digit or leading zero, UPC-E, case-level GTIN-14, Excel scientific notation) into a standard 14-digit key and a confidence (`valid`, `repaired`, `ambiguous`, `invalid`). The product library, performance import, photo/PDF planogram matching and image lookup compare on that key. Settings → UPC format says how a company's files are written (or detects it). Retailer item numbers that are not GTINs are kept as item codes and matched on the SKU column. Tests: `node scripts/test-gtin.mjs`.

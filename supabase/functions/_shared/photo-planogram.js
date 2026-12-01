@@ -7,6 +7,8 @@
 //      dimensions, never from the photo.                                                                         [buildPlanogramFromDraft]
 
 export const PLACEHOLDER_PRODUCT_ID = "placeholder-unknown";
+import { matchKeys, gtinKey } from "./gtin.js";
+
 export const DEFAULT_PLACEHOLDER_DIMS = { w: 3, h: 8, d: 3 };
 export const isPlaceholderProduct = (p) => !!p && (p.isPlaceholder === true || p.id === PLACEHOLDER_PRODUCT_ID);
 export const makePlaceholderProduct = (dims = DEFAULT_PLACEHOLDER_DIMS) => ({
@@ -50,7 +52,10 @@ export function matchItem(item, products, upcOf) {
   const want = normUpc(item.upc);
   if (want.length >= 5) {
     // a printed number may be the UPC or the retailer's item number (kept in the product's SKU)
-    const hit = lib.find((p) => normUpc(upcOf ? upcOf(p) : p.upc) === want) || lib.find((p) => normUpc(p.sku) === want);
+    // same product however the code is written: 10 to 14 digits, with or without the check digit or a leading zero
+    const wantKeys = matchKeys(item.upc);
+    const hit = (wantKeys.length && lib.find((p) => { const k = gtinKey(upcOf ? upcOf(p) : p.upc); return !!k && wantKeys.includes(k); }))
+      || lib.find((p) => normUpc(upcOf ? upcOf(p) : p.upc) === want) || lib.find((p) => normUpc(p.sku) === want);
     if (hit) return { productId: hit.id, how: "upc", score: 1, candidates: [] };
   }
   const label = [item.brand, item.name].filter(Boolean).join(" ") || item.text;

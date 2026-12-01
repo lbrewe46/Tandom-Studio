@@ -130,7 +130,7 @@ export function computeResetImpact({ planogram, allPlanograms, products, perform
 
   const rows = (planogram.storeIds || []).map((sid) => {
     const store = storeById[sid] || {};
-    const row = { storeId: sid, storeName: store.name || sid, storeNumber: store.storeNumber || "", region: store.region || "", format: store.format || "" };
+    const row = { storeId: sid, storeName: store.name || sid, storeNumber: store.storeNumber || "", retailer: store.retailer || "", region: store.region || "", format: store.format || "" };
     const exec = planogram.execution?.[sid];
     const goLive = exec?.status === "completed" ? datePart(exec.completedAt) : null;
     if (!goLive) return { ...row, status: "not_executed" };
