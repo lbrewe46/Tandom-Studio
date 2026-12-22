@@ -444,7 +444,8 @@ test("a small drawing in feet: units read from the header or guessed from size, 
     const r = readBlueprint(txt);
     assert.equal(r.units.chosen, "feet");
     assert.equal(r.fixtures.length + r.unmatchedOutlines.length, 15);
-    const dairy = r.unmatchedOutlines.find((o) => o.nearText === "DAIRY AND EGGS");
+    assert.equal(r.fixtures.find((f) => f.label === "DAIRY AND EGGS").gondola.kind, "cooler");
+    const dairy = r.fixtures.map((f) => r.outlines.find((o) => o.id === f.outlineId)).find((o, i) => r.fixtures[i].label === "DAIRY AND EGGS");
     assert.ok(dairy && Math.abs(Math.max(dairy.w, dairy.h) - 228) < 2); // 19 ft, not joined to its neighbour
     assert.ok(r.fixtures.find((f) => f.label === "MEAT AND DELI" && Math.abs(gondolaLengthIn(f.gondola) - 240) < 2));
   }

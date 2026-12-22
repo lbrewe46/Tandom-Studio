@@ -248,7 +248,7 @@ export function blueprintFromImport(result, { id, name, storeId = null, include,
     const ov = overrides[o.id] || {};
     const long = Math.max(o.w, o.h);
     const nearKind = o.nearText ? (parseFixtureLabel(o.nearText) || {}).kind : null;
-    gondolas.push(makeGondola({ id: o.id, label: ov.label != null ? ov.label : (o.nearText || ""), kind: ov.kind || nearKind || "gondola", lengthIn: ov.lengthIn > 0 ? ov.lengthIn : long, depthIn: Math.min(o.w, o.h), x: o.x0, y: o.y0, angle: o.w >= o.h ? 0 : 90 }));
+    gondolas.push(makeGondola({ id: o.id, label: ov.label != null ? ov.label : (o.nearText || ""), kind: ov.kind || nearKind || o.layerKind || "gondola", lengthIn: ov.lengthIn > 0 ? ov.lengthIn : long, depthIn: Math.min(o.w, o.h), x: o.x0, y: o.y0, angle: o.w >= o.h ? 0 : 90 }));
   }
   return { id: id || uid("bp"), name: name || fileName || "Blueprint", storeId, fileName, units: result.units.chosen, importedAt: new Date().toISOString(), gondolas, underlay: compactUnderlay(clipToFixtures(result.underlay, gondolas)) };
 }

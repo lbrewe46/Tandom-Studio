@@ -160,7 +160,7 @@ export function outlinesFromSegments(segs, { snap = 0.6, minLong = 6, minShort =
     }
   });
   const comp = new Map();
-  items.forEach((s, i) => { const r = find(i); (comp.get(r) || comp.set(r, { pts: [], n: 0 }).get(r)).pts.push(...s.pts); comp.get(r).n++; });
+  items.forEach((s, i) => { const r = find(i); (comp.get(r) || comp.set(r, { pts: [], n: 0 }).get(r)).pts.push(...s.pts); comp.get(r).n++; (comp.get(r).layers = comp.get(r).layers || []).push(s.layer); });
   groups.push(...comp.values());
   const out = [];
   for (const g of groups) {
@@ -168,7 +168,8 @@ export function outlinesFromSegments(segs, { snap = 0.6, minLong = 6, minShort =
     for (const [x, y] of g.pts) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
     const w = x1 - x0, h = y1 - y0;
     if (Math.max(w, h) < minLong || Math.min(w, h) < minShort) continue;
-    out.push({ x0, y0, x1, y1, w, h, parts: g.n });
+    const ls = g.layers || []; const layer = ls.sort((a, b) => ls.filter((v) => v === b).length - ls.filter((v) => v === a).length)[0] || null;
+    out.push({ x0, y0, x1, y1, w, h, parts: g.n, layer });
   }
   return out;
 }
@@ -197,6 +198,7 @@ export function inferUnits(matched) {
 // ---------- the whole import ----------
 // A label counts as a fixture label when it gives a length, a door count, or at least a recognisable fixture type.
 export const isFixtureLabel = (p) => !!p && !!(p.lengthIn || p.doors || p.kind);
+const layerKind = (l) => (/freezer/i.test(l || "") ? "freezer" : /cooler|refrig|dairy/i.test(l || "") ? "cooler" : null);
 const scaleBox = (o, f) => ({ ...o, x0: o.x0 * f, y0: o.y0 * f, x1: o.x1 * f, y1: o.y1 * f, w: o.w * f, h: o.h * f });
 
 // readBlueprint(text, options) -> everything the confirm step shows. All geometry in the result is in INCHES.
@@ -253,10 +255,12 @@ export function readBlueprint(text, options = {}) {
     const o = byId[id]; let best = null, bd = 120;
     for (const t of allTexts) { const dx = Math.max(o.x0 - t.x, 0, t.x - o.x1), dy = Math.max(o.y0 - t.y, 0, t.y - o.y1), d = Math.hypot(dx, dy); if (d < bd && t.text) { bd = d; best = t.text; } }
     o.nearText = best;
+    o.layerKind = layerKind(o.layer);
   }
   const fixtures = m2.matched.map((m) => {
     const o = byId[m.outlineId];
-    const made = gondolaFromOutline(o, m.parsed);
+    const lk = layerKind(o.layer); const parsedK = m.parsed && !m.parsed.kind && lk ? { ...m.parsed, kind: lk } : m.parsed;
+    const made = gondolaFromOutline(o, parsedK);
     return { outlineId: m.outlineId, label: m.label, parsed: m.parsed, gondola: made.gondola, notes: made.notes, distIn: m.distIn };
   });
   const scalePts = (s) => ({ layer: s.layer, closed: s.closed, pts: s.pts.map(([x, y]) => [x * factor, y * factor]) });

@@ -14,7 +14,7 @@ export function parseLength(text) {
 
 const KINDS = [
   { re: /FROZEN|FREEZER|ICE MERCH/i, kind: "freezer" },
-  { re: /\bREF\b|REFRIG|COOLER|\bM\/D\b|MULTI.?DECK|WALK.?IN|SERVICE|MEAT|SEAFOOD/i, kind: "cooler" },
+  { re: /\bREF\b|REFRIG|COOLER|\bM\/D\b|MULTI.?DECK|WALK.?IN|SERVICE|MEAT|SEAFOOD|DAIRY|DELI|EGGS/i, kind: "cooler" },
   { re: /\bEND\b|END ?CAP/i, kind: "endcap" },
   { re: /BIN|TABLE|PALLET|DISPLAY/i, kind: "bin" },
   { re: /SHELV|GONDOLA|CUSTOM SHELF|WALL/i, kind: "gondola" },

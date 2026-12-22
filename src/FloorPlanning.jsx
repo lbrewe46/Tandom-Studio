@@ -334,7 +334,7 @@ function ImportBlueprint({ onSaved, onCancel, storeId }) {
                           <td className="py-1 w-8"><input type="checkbox" checked={on} onChange={(e) => { const n = new Set(include); e.target.checked ? n.add(o.id) : n.delete(o.id); setInclude(n); }} /></td>
                           <td className="pr-2 w-28">{feetLabel(Math.max(o.w, o.h))} × {feetLabel(Math.min(o.w, o.h))}</td>
                           <td className="pr-2"><input placeholder="Name (optional)" className={inputCls + " !py-0.5 !text-xs"} value={ov.label != null ? ov.label : (o.nearText || "")} onChange={(e) => setOver({ ...over, [o.id]: { ...ov, label: e.target.value } })} /></td>
-                          <td className="w-32"><select className={inputCls + " !py-0.5 !text-xs"} value={ov.kind || (o.nearText && parseFixtureLabel(o.nearText)?.kind) || "gondola"} onChange={(e) => setOver({ ...over, [o.id]: { ...ov, kind: e.target.value } })}>{GONDOLA_KINDS.map((k) => <option key={k.id} value={k.id}>{KIND_LABEL[k.id] || k.label}</option>)}</select></td>
+                          <td className="w-32"><select className={inputCls + " !py-0.5 !text-xs"} value={ov.kind || (o.nearText && parseFixtureLabel(o.nearText)?.kind) || o.layerKind || "gondola"} onChange={(e) => setOver({ ...over, [o.id]: { ...ov, kind: e.target.value } })}>{GONDOLA_KINDS.map((k) => <option key={k.id} value={k.id}>{KIND_LABEL[k.id] || k.label}</option>)}</select></td>
                         </tr>
                       );
                     })}
