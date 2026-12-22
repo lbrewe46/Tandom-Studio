@@ -6,7 +6,7 @@ import {
   RotateCw, X, Layers, Package, Boxes, Ruler, ArrowLeft, Check, Grid3x3,
   Pencil, Save, AlertTriangle, RefreshCw, Download, Upload, FileSpreadsheet, CalendarDays, TrendingUp,
   Maximize2, Minimize2, Store, ChevronDown, ChevronUp, AlignLeft, AlignCenter, AlignRight, Search, Eye, Printer, Copy,
-  LogOut, Mail, Lock, ImageOff, Palette, ZoomIn, ZoomOut, Crosshair, Globe, HelpCircle, BarChart3, Sparkles, Users, Send, Link2, Undo2, Redo2
+  LogOut, Mail, Lock, ImageOff, Palette, ZoomIn, ZoomOut, Crosshair, Globe, HelpCircle, BarChart3, Sparkles, Users, Send, Link2, Undo2, Redo2, LayoutDashboard
 } from "lucide-react";
 import {
   supabase, supabaseConfigured, pendingWriteListeners,
@@ -4227,7 +4227,7 @@ const HELP_SECTIONS = [
     id: "assortment",
     title: "Assortment",
     blocks: [
-      { type: "p", text: "The **Assortment Planner** (Admins and Category Managers; switch to it from the buttons at the top, between Event Planner and Space Planner) helps you decide which new items earn shelf space, and what comes out to make room. Choose a **Category**, who to **look at** (all stores, a region, a store cluster, a format or one store), the **Period** and what to **compare with**." },
+      { type: "p", text: "The **Assortment Planner** (Admins and Category Managers; switch to it from the buttons at the top, between Event Planner and Floor Planning) helps you decide which new items earn shelf space, and what comes out to make room. Choose a **Category**, who to **look at** (all stores, a region, a store cluster, a format or one store), the **Period** and what to **compare with**." },
       { type: "ul", items: [
         "**Segments:** list the product attributes in the order a shopper decides at the shelf (for cereal: Age group, then Sugar level, then Brand). The table splits the category that way and shows each segment's sales, share of sales, share of shelf space, space index (over 100 earns more than the room it takes), growth, and which segment holds the most space.",
         "**Slow movers:** every item ranked slowest first by units per store per week, with the bottom quarter flagged. Compare across regions, clusters, formats or stores to see where an item is slow in most places versus just one.",
@@ -11060,6 +11060,7 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
 const APP_MODES = [
   { id: "eventPlanner", label: "Event Planner", icon: CalendarDays },
   { id: "assortment", label: "Assortment Planner", icon: Grid3x3, plannerOnly: true },
+  { id: "floorPlanning", label: "Floor Planning", icon: LayoutDashboard, plannerOnly: true },
   { id: "planner", label: "Space Planner", icon: Layers },
   { id: "storeAssistant", label: "Store Assistant", icon: Store },
 ];
@@ -15050,7 +15051,7 @@ const fmtDuration = (sec) => {
   return `${Math.floor(m / 60)} h ${m % 60} min`;
 };
 const USAGE_ROLE_LABELS = { admin: "Admin", category_manager: "Category Manager", event_planner: "Event Planner", regional_manager: "Regional Manager", store_associate: "Store Associate", unknown: "Unknown" };
-const USAGE_MODULE_LABELS = { eventPlanner: "Event Planner", assortment: "Assortment Planner", storeAssistant: "Store Assistant", planner: "Space Planner" };
+const USAGE_MODULE_LABELS = { eventPlanner: "Event Planner", assortment: "Assortment Planner", floorPlanning: "Floor Planning", storeAssistant: "Store Assistant", planner: "Space Planner" };
 const usageModuleLabel = (key) => { const [mode, tab] = String(key).split(":"); const base = USAGE_MODULE_LABELS[mode] || mode; return tab ? `${base} › ${tab}` : base; };
 
 // A small line chart of DAU, WAU and MAU over the period (no chart library needed).
@@ -15996,7 +15997,7 @@ function AppContent({ session }) {
   }
 
   // each role lands on its own screen; restricted roles can't reach the others
-  const effectiveMode = isStoreScoped ? "storeAssistant" : isEventPlanner ? "eventPlanner" : isFloorRole ? "floorPlanning" : appMode === "assortment" && !isPlanner ? "planner" : appMode;
+  const effectiveMode = isStoreScoped ? "storeAssistant" : isEventPlanner ? "eventPlanner" : isFloorRole ? "floorPlanning" : (appMode === "assortment" || appMode === "floorPlanning") && !isPlanner ? "planner" : appMode;
   const effectiveStoreId = userRole === "store_associate" ? profile.store_id : selectedStoreId;
   usageModuleRef.current = effectiveMode === "planner" ? `planner:${tab}` : effectiveMode;
 
@@ -16047,7 +16048,8 @@ function AppContent({ session }) {
           <div className="w-7 h-7 rounded bg-amber-500 flex items-center justify-center text-slate-900 font-black text-sm">T</div>
           <span className="font-bold tracking-tight">Tandom Studio</span>
           <span className="text-xs text-slate-400">Floor Planning</span>
-          <div className="ml-auto flex items-center gap-3">
+          <div className="ml-auto flex items-center gap-3 flex-wrap">
+            {isPlanner && <ModeSwitcher current="floorPlanning" onSwitch={setAppMode} canAssort={isPlanner} />}
             {session?.user?.email && (
               <span className="text-xs text-slate-400 flex items-center gap-2 border-l border-slate-700 pl-3">
                 {session.user.email}
@@ -16180,7 +16182,6 @@ function AppContent({ session }) {
           {isPlanner && <TabButton active={tab === "resetImpact"} onClick={() => setTab("resetImpact")} icon={TrendingUp}>Reset Impact</TabButton>}
           <TabButton active={tab === "storeFeedback"} onClick={() => setTab("storeFeedback")} icon={AlertTriangle}>Store Feedback</TabButton>
           {isPlanner && <TabButton active={tab === "compliance"} onClick={() => setTab("compliance")} icon={Eye}>Compliance</TabButton>}
-          {canSeeFloorPlanning && <TabButton active={tab === "floorPlanning"} onClick={() => setTab("floorPlanning")} icon={Grid3x3}>Floor Planning</TabButton>}
           {isPlanner && <TabButton active={tab === "resetSchedule"} onClick={() => setTab("resetSchedule")} icon={CalendarDays}>Reset Schedule</TabButton>}
           {isPlanner && <TabButton active={tab === "execution"} onClick={() => setTab("execution")} icon={Mail} badge={openEscalations}>Execution Monitoring</TabButton>}
           {isAdmin && <TabButton active={tab === "usage"} onClick={() => setTab("usage")} icon={Users}>Usage</TabButton>}
@@ -16296,8 +16297,6 @@ function AppContent({ session }) {
             performance={performance}
             productSchema={productSchema}
           />
-        ) : tab === "floorPlanning" && canSeeFloorPlanning ? (
-          <FloorPlanningModule role={userRole} userId={session?.user?.id} stores={stores} planograms={planograms} />
         ) : tab === "usage" && isAdmin ? (
           <UsageView />
         ) : tab === "resetImpact" && isPlanner ? (

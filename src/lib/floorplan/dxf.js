@@ -120,7 +120,7 @@ export function layerSummary(flat) {
 }
 
 // Layers that probably carry fixtures (shelving, coolers, equipment), judged by name. The Floor Planner confirms.
-const FIXTURE_LAYER = /(fixture|^fx|shelv|gondola|equip|cooler|freezer|case|merch|display|bin|rack)/i;
+const FIXTURE_LAYER = /(fixture|^fx|shelv|gondola|equip|cooler|freezer|case|merch|display|bin|rack|aisle|produce|checkout|counter)/i;
 const NOT_FIXTURE_LAYER = /(wall|door|window|grid|dim|text|anno|note|title|demo|ceil|light|elec|mech|plumb|drain|floor|column|storefront|curb|symb|defpoints|hatch|room|rm-)/i;
 export function suggestFixtureLayers(layers) {
   return layers.filter((l) => FIXTURE_LAYER.test(l.short) && !NOT_FIXTURE_LAYER.test(l.short)).map((l) => l.layer);
@@ -229,13 +229,31 @@ export function readBlueprint(text, options = {}) {
     const tries = Object.keys(UNIT_INCHES).map(attempt).sort((a, b) => b.agree - a.agree || b.matches - a.matches);
     if (tries[0] && tries[0].agree > 0) { guessedUnits = tries[0].name; guess = { samples: tries[0].samples, confidence: tries[0].agree / Math.max(1, tries[0].samples) }; }
   }
-  const chosen = options.units || fromHeader || guessedUnits || "inches";
+  // No setting and no usable labels: a store drawn in inches would be thousands of units across, so a drawing a few hundred units wide is in feet.
+  let sheetGuess = null;
+  if (!fromHeader && !guessedUnits) {
+    let mx = 0; for (const sg of flat.segs) for (const q of sg.pts) mx = Math.max(mx, Math.abs(q[0]), Math.abs(q[1]));
+    if (mx > 0 && mx < 400) sheetGuess = "feet";
+  }
+  const chosen = options.units || fromHeader || guessedUnits || sheetGuess || "inches";
   const factor = UNIT_INCHES[chosen] || 1;
+  // Pass 2 joins loose lines with a tolerance of 0.6 in, whatever the drawing unit is.
+  if (factor !== 1) {
+    const re = outlinesFromSegments(flat.segs.filter((sg) => use.has(sg.layer)), { snap: 0.6 / factor, minLong: 6 / factor, minShort: 3 / factor });
+    raw.length = 0; re.forEach((o, i) => { o.id = `o${i + 1}`; raw.push(o); });
+  }
   // Pass 2: everything in inches.
   const outlines = raw.map((o) => scaleBox(o, factor)).filter((o) => Math.max(o.w, o.h) <= 1800); // anything over 150 ft is a wall or a frame, not a fixture
   const labelsIn = labels.map((l) => ({ ...l, x: l.x * factor, y: l.y * factor }));
   const m2 = matchLabels(outlines, labelsIn, { maxDistIn: 90 });
   const byId = Object.fromEntries(outlines.map((o) => [o.id, o]));
+  // an outline with no recognisable label is named after the nearest text of any kind (a category name, an aisle number)
+  const allTexts = flat.texts.map((t) => ({ text: cleanText(t.text), x: t.x * factor, y: t.y * factor }));
+  for (const id of m2.unmatchedOutlines) {
+    const o = byId[id]; let best = null, bd = 120;
+    for (const t of allTexts) { const dx = Math.max(o.x0 - t.x, 0, t.x - o.x1), dy = Math.max(o.y0 - t.y, 0, t.y - o.y1), d = Math.hypot(dx, dy); if (d < bd && t.text) { bd = d; best = t.text; } }
+    o.nearText = best;
+  }
   const fixtures = m2.matched.map((m) => {
     const o = byId[m.outlineId];
     const made = gondolaFromOutline(o, m.parsed);
@@ -245,7 +263,7 @@ export function readBlueprint(text, options = {}) {
   return {
     parsedSummary: { blocks: Object.keys(parsed.blocks).length, inserts: flat.inserts, segments: flat.segs.length, texts: flat.texts.length },
     layers, suggestedFixtureLayers: suggested, fixtureLayers,
-    units: { chosen, fromHeader, guessed: guessedUnits, guessSamples: guess.samples, guessAgreement: guess.confidence, factor },
+    units: { chosen, fromHeader, guessed: guessedUnits || sheetGuess, sheetGuess: !!sheetGuess, guessSamples: guess.samples, guessAgreement: guess.confidence, factor },
     outlines, fixtures, unmatchedOutlines: m2.unmatchedOutlines.map((id) => byId[id]), unusedLabels: m2.unusedLabels,
     // line work for the underlay, in inches
     underlay: flat.segs.map(scalePts),

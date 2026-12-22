@@ -4,7 +4,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from "react"
 import { Plus, Trash2, ArrowLeft, Save, Upload, AlertTriangle, RefreshCw, Check, ZoomIn, ZoomOut, Maximize2, Undo2, Redo2, Printer, X, ChevronDown, ChevronUp, Crosshair, TrendingUp } from "lucide-react";
 import {
   can, canEditPlan, canApprovePlan, resolveStatuses, feetLabel, GONDOLA_KINDS, BLOCK_LEVELS, ROLE_TAGS, gondolaLengthIn, gondolaById, blockById,
-  readBlueprint, blueprintFromImport, newFloorPlan, underlayPathData, sectionRects, gondolaBox, planBounds, secKey, sectionOwners, sectionsFromSpans,
+  readBlueprint, parseFixtureLabel, blueprintFromImport, newFloorPlan, underlayPathData, sectionRects, gondolaBox, planBounds, secKey, sectionOwners, sectionsFromSpans,
   createBlock, addSectionsToBlock, removeSectionsFromBlock, updateBlock, deleteBlock, addPlacement, removePlacement, updatePlacement, movePlacement,
   blockStats, selectionTotals, totalsByName, addGondola, removeGondola, updateGondola, setSectionWidth, validateFloorPlan, scoreLayout, GROCERY_STARTER_RULES, GROCERY_STARTER_GROUPS,
 } from "./lib/floorplan/index.js";
@@ -216,7 +216,7 @@ function ImportBlueprint({ onSaved, onCancel, storeId }) {
       try {
         const r = readBlueprint(text, opts);
         setResult(r); setLayers(new Set(r.fixtureLayers)); setUnitsChoice(r.units.chosen);
-        setInclude(new Set(r.fixtures.map((f) => f.outlineId))); setOver({});
+        setInclude(new Set([...r.fixtures.map((f) => f.outlineId), ...((r.fixtures.length < 6 ? r.unmatchedOutlines : []) || []).filter((o) => Math.max(o.w, o.h) >= 24 && Math.min(o.w, o.h) >= 6).slice(0, 60).map((o) => o.id)])); setOver({});
         if (!r.fixtures.length && !r.outlines.length) setErr("No fixture outlines were found on the chosen layers. Choose other layers below.");
       } catch (e) { setErr("That file could not be read: " + (e?.message || e)); }
       setBusy(false);
@@ -333,8 +333,8 @@ function ImportBlueprint({ onSaved, onCancel, storeId }) {
                         <tr key={o.id} className="border-t border-slate-100">
                           <td className="py-1 w-8"><input type="checkbox" checked={on} onChange={(e) => { const n = new Set(include); e.target.checked ? n.add(o.id) : n.delete(o.id); setInclude(n); }} /></td>
                           <td className="pr-2 w-28">{feetLabel(Math.max(o.w, o.h))} × {feetLabel(Math.min(o.w, o.h))}</td>
-                          <td className="pr-2"><input placeholder="Name (optional)" className={inputCls + " !py-0.5 !text-xs"} value={ov.label || ""} onChange={(e) => setOver({ ...over, [o.id]: { ...ov, label: e.target.value } })} /></td>
-                          <td className="w-32"><select className={inputCls + " !py-0.5 !text-xs"} value={ov.kind || "gondola"} onChange={(e) => setOver({ ...over, [o.id]: { ...ov, kind: e.target.value } })}>{GONDOLA_KINDS.map((k) => <option key={k.id} value={k.id}>{KIND_LABEL[k.id] || k.label}</option>)}</select></td>
+                          <td className="pr-2"><input placeholder="Name (optional)" className={inputCls + " !py-0.5 !text-xs"} value={ov.label != null ? ov.label : (o.nearText || "")} onChange={(e) => setOver({ ...over, [o.id]: { ...ov, label: e.target.value } })} /></td>
+                          <td className="w-32"><select className={inputCls + " !py-0.5 !text-xs"} value={ov.kind || (o.nearText && parseFixtureLabel(o.nearText)?.kind) || "gondola"} onChange={(e) => setOver({ ...over, [o.id]: { ...ov, kind: e.target.value } })}>{GONDOLA_KINDS.map((k) => <option key={k.id} value={k.id}>{KIND_LABEL[k.id] || k.label}</option>)}</select></td>
                         </tr>
                       );
                     })}

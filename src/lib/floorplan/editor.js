@@ -2,6 +2,7 @@
 // Every function returns a NEW plan; the screen keeps the history for undo. Geometry is in inches; y points up (CAD style).
 import { makeBlock, makePlacement, makeGondola, makeFloorPlan, gondolaLengthIn, gondolaById, blockById, BLOCK_LEVELS } from "./model.js";
 import { layoutPlacements, blockLengthIn } from "./geometry.js";
+import { parseFixtureLabel } from "./blueprint.js";
 
 const uid = (p) => `${p}_${Math.random().toString(36).slice(2, 9)}`;
 export const secKey = (gondolaId, idx) => `${gondolaId}:${idx}`;
@@ -246,7 +247,8 @@ export function blueprintFromImport(result, { id, name, storeId = null, include,
     if (!set || !set.has(o.id)) continue;
     const ov = overrides[o.id] || {};
     const long = Math.max(o.w, o.h);
-    gondolas.push(makeGondola({ id: o.id, label: ov.label || "", kind: ov.kind || "gondola", lengthIn: ov.lengthIn > 0 ? ov.lengthIn : long, depthIn: Math.min(o.w, o.h), x: o.x0, y: o.y0, angle: o.w >= o.h ? 0 : 90 }));
+    const nearKind = o.nearText ? (parseFixtureLabel(o.nearText) || {}).kind : null;
+    gondolas.push(makeGondola({ id: o.id, label: ov.label != null ? ov.label : (o.nearText || ""), kind: ov.kind || nearKind || "gondola", lengthIn: ov.lengthIn > 0 ? ov.lengthIn : long, depthIn: Math.min(o.w, o.h), x: o.x0, y: o.y0, angle: o.w >= o.h ? 0 : 90 }));
   }
   return { id: id || uid("bp"), name: name || fileName || "Blueprint", storeId, fileName, units: result.units.chosen, importedAt: new Date().toISOString(), gondolas, underlay: compactUnderlay(clipToFixtures(result.underlay, gondolas)) };
 }

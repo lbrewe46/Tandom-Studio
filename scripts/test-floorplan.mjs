@@ -438,4 +438,16 @@ test("a cooler planogram (.psa) gives its door count from the Segment records, w
   if (fs.existsSync(f)) { const real = parsePsaDoors(fs.readFileSync(f, "utf8")); assert.equal(real.doorCount, 8); assert.equal(real.widthIn, 232); assert.equal(real.widthMatchesDoors, true); }
 });
 
+test("a small drawing in feet: units read from the header or guessed from size, loose lines joined in inches, unlabelled outlines named from nearby text", () => {
+  const dxf = fs.readFileSync(new URL("./fixtures-small-grocery.dxf", import.meta.url), "utf8");
+  for (const txt of [dxf, dxf.replace(/9\n\$INSUNITS\n70\n2\n/, "")]) {
+    const r = readBlueprint(txt);
+    assert.equal(r.units.chosen, "feet");
+    assert.equal(r.fixtures.length + r.unmatchedOutlines.length, 15);
+    const dairy = r.unmatchedOutlines.find((o) => o.nearText === "DAIRY AND EGGS");
+    assert.ok(dairy && Math.abs(Math.max(dairy.w, dairy.h) - 228) < 2); // 19 ft, not joined to its neighbour
+    assert.ok(r.fixtures.find((f) => f.label === "MEAT AND DELI" && Math.abs(gondolaLengthIn(f.gondola) - 240) < 2));
+  }
+});
+
 console.log(`\n${passed} passed`);
