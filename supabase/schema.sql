@@ -581,7 +581,9 @@ alter table profiles add column if not exists regions text[] not null default '{
 
 alter table profiles drop constraint if exists profiles_role_check;
 alter table profiles add constraint profiles_role_check
-  check (role in ('admin', 'category_manager', 'regional_manager', 'event_planner', 'store_associate'));
+  check (role in ('admin', 'category_manager', 'regional_manager', 'event_planner', 'store_associate', 'floor_planner', 'store_design'));
+-- floor_planner and store_design are for Floor Planning (built in phases; see src/lib/floorplan/access.js). They are allowed here so the
+-- database is ready, but nobody can be invited into them yet: manage-users and the Users list do not offer them until the editor ships.
 
 -- The store ids the signed-in user is scoped to: [] when they have none, NULL for roles that aren't store-scoped.
 create or replace function current_user_store_ids()
