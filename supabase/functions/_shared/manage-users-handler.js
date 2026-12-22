@@ -16,7 +16,7 @@
 import { json, preflightOrWrongMethod, authenticate } from "./http.js";
 
 export const ALLOWED_ROLES = ["admin"];
-export const ASSIGNABLE_ROLES = ["admin", "category_manager", "regional_manager", "event_planner", "store_associate"];
+export const ASSIGNABLE_ROLES = ["admin", "category_manager", "regional_manager", "event_planner", "store_associate", "floor_planner", "store_design"];
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 async function fetchAll(db, table, columns) {

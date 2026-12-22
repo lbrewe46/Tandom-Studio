@@ -1,4 +1,5 @@
 import { supabase, supabaseConfigured } from "./supabaseClient.js";
+import { planToRow, planFromRow, planSummaryFromRow, planListColumns, blueprintToRow, blueprintFromRow } from "./floorplan/records.js";
 
 export { supabase, supabaseConfigured };
 
@@ -382,4 +383,74 @@ export async function loadProposalsByIds(ids) {
   } catch (e) {
     return { ok: false, rows: [] };
   }
+}
+
+
+// ---- Floor Planning ----------------------------------------------------------------------------------------------------------
+// Plans and blueprints live in their own tables (see supabase/schema.sql). The list comes without the big JSON; open one to get it all.
+export async function loadFloorPlanList() {
+  if (!supabase) return { ok: false, rows: [], error: "Supabase isn't configured." };
+  try {
+    const { data, error } = await supabase.from("floor_plans").select(planListColumns).order("updated_at", { ascending: false }).limit(1000);
+    if (error || !data) return { ok: false, rows: [], error: error?.message };
+    return { ok: true, rows: data.map(planSummaryFromRow) };
+  } catch (e) { return { ok: false, rows: [], error: e?.message }; }
+}
+export async function loadFloorPlan(id) {
+  if (!supabase) throw new Error("Supabase isn't configured.");
+  const { data, error } = await supabase.from("floor_plans").select("*").eq("id", id).maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error("That floor plan wasn't found (or your role can't see it).");
+  return planFromRow(data);
+}
+// Creates or updates. A save that changes nothing a person may change comes back empty, which is reported rather than hidden.
+export async function saveFloorPlan(plan, { isNew = false } = {}) {
+  if (!supabase) throw new Error("Supabase isn't configured.");
+  const row = planToRow(plan);
+  const q = isNew ? supabase.from("floor_plans").insert(row) : supabase.from("floor_plans").update(row).eq("id", plan.id);
+  const { data, error } = await q.select("*").maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error("The floor plan wasn't saved (does your role allow it?).");
+  return planFromRow(data);
+}
+export async function setFloorPlanStatus(id, status) {
+  if (!supabase) throw new Error("Supabase isn't configured.");
+  const { data, error } = await supabase.from("floor_plans").update({ status }).eq("id", id).select("*").maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error("The status wasn't changed (does your role allow it?).");
+  return planFromRow(data);
+}
+export async function deleteFloorPlan(id) {
+  if (!supabase) throw new Error("Supabase isn't configured.");
+  const { data, error } = await supabase.from("floor_plans").delete().eq("id", id).select("id");
+  if (error) throw new Error(error.message);
+  if (!data || data.length === 0) throw new Error("The floor plan wasn't deleted (only Work in progress or Historical plans can be deleted).");
+}
+export async function loadBlueprintList() {
+  if (!supabase) return { ok: false, rows: [] };
+  try {
+    const { data, error } = await supabase.from("blueprints").select("id, store_id, name, updated_at").order("updated_at", { ascending: false }).limit(500);
+    if (error || !data) return { ok: false, rows: [], error: error?.message };
+    return { ok: true, rows: data.map((r) => ({ id: r.id, storeId: r.store_id || null, name: r.name, updatedAt: r.updated_at })) };
+  } catch (e) { return { ok: false, rows: [], error: e?.message }; }
+}
+export async function loadBlueprint(id) {
+  if (!supabase) throw new Error("Supabase isn't configured.");
+  const { data, error } = await supabase.from("blueprints").select("*").eq("id", id).maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error("That blueprint wasn't found (or your role can't see it).");
+  return blueprintFromRow(data);
+}
+export async function saveBlueprint(bp, { isNew = true } = {}) {
+  if (!supabase) throw new Error("Supabase isn't configured.");
+  const row = blueprintToRow(bp);
+  const q = isNew ? supabase.from("blueprints").insert(row) : supabase.from("blueprints").update(row).eq("id", bp.id);
+  const { data, error } = await q.select("id").maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error("The blueprint wasn't saved (does your role allow it?).");
+  return bp;
+}
+export async function loadFloorplanSettings() {
+  const v = await safeGet("settings:floorplan");
+  return v && typeof v === "object" ? v : {};
 }

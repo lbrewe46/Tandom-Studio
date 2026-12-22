@@ -19,6 +19,8 @@ import { spaceFit, createFitCache } from "../supabase/functions/_shared/space-fi
 import { downloadPack } from "./lib/pack-pptx.js";
 import { PLAN_STATUSES, buildPack, contextRows, storeGroups, planStatusLabel, planItemFromProposal, planTotals, proposalsAvailableForPlan, planRows, planDateFlags, planLink, planIdFromHash, planVersionIds, eventLinkChanges, eventDrift, planSequence, planTimeline } from "./lib/plans.js";
 import { startUsageTracking } from "./lib/usage.js";
+import FloorPlanningModule from "./FloorPlanning.jsx";
+import { can as canFloorplan } from "./lib/floorplan/access.js";
 import { LABOR_STANDARD_FIELDS, LABOR_POOLS, mergeLaborSettings, countResetChanges, estimateResetHours, blackoutRanges, buildResetJobs, scheduleResets, laborCalibration, scaleStandards } from "./lib/labor.js";
 import { buildStoreOrderList } from "./lib/orders.js";
 import { planStoreImport, storeTemplateHeaders } from "./lib/store-import.js";
@@ -12934,6 +12936,8 @@ const USER_ROLES = [
   { id: "regional_manager", label: "Regional Manager", hint: "Store Assistant for every store in their regions", landing: "Store Assistant" },
   { id: "event_planner", label: "Event Planner", hint: "Event Planner; can view planograms and stores", landing: "Event Planner" },
   { id: "store_associate", label: "Store Associate", hint: "Store Assistant for their one store", landing: "Store Assistant" },
+  { id: "floor_planner", label: "Floor Planner", hint: "Builds floor plans: imports blueprints, category blocks, planograms on blocks", landing: "Floor Planning" },
+  { id: "store_design", label: "Store Design Team", hint: "Views floor plans and blueprints; uploads blueprints", landing: "Floor Planning" },
 ];
 
 // Admin-only. Invite people by email (role and store/regions set up front) and manage who has which role.
@@ -15186,7 +15190,9 @@ function AppContent({ session }) {
   const isAdmin = userRole === "admin";
   const isStoreScoped = userRole === "store_associate" || userRole === "regional_manager"; // lands on Store Assistant only
   const isEventPlanner = userRole === "event_planner"; // lands on Event Planner only
-  const isRestricted = isStoreScoped || isEventPlanner;
+  const isFloorRole = userRole === "floor_planner" || userRole === "store_design"; // lands on Floor Planning only
+  const isRestricted = isStoreScoped || isEventPlanner || isFloorRole;
+  const canSeeFloorPlanning = canFloorplan(userRole, "floorplan.view");
   const signOut = () => supabase.auth.signOut();
   const isPlanner = userRole === "admin" || userRole === "category_manager"; // may see Reset Impact and Execution follow-up
   const [openEscalations, setOpenEscalations] = useState(0);
@@ -15990,7 +15996,7 @@ function AppContent({ session }) {
   }
 
   // each role lands on its own screen; restricted roles can't reach the others
-  const effectiveMode = isStoreScoped ? "storeAssistant" : isEventPlanner ? "eventPlanner" : appMode === "assortment" && !isPlanner ? "planner" : appMode;
+  const effectiveMode = isStoreScoped ? "storeAssistant" : isEventPlanner ? "eventPlanner" : isFloorRole ? "floorPlanning" : appMode === "assortment" && !isPlanner ? "planner" : appMode;
   const effectiveStoreId = userRole === "store_associate" ? profile.store_id : selectedStoreId;
   usageModuleRef.current = effectiveMode === "planner" ? `planner:${tab}` : effectiveMode;
 
@@ -16030,6 +16036,30 @@ function AppContent({ session }) {
         taskTypes={taskTypes}
         onUpdateTaskTypes={updateTaskTypes}
       />
+    );
+  }
+
+  if (effectiveMode === "floorPlanning") {
+    return (
+      <div className="min-h-screen bg-slate-100 text-slate-800" style={{ fontFamily: "ui-sans-serif, system-ui, sans-serif" }}>
+        <style>{`@media print { .no-print { display: none !important; } body, .min-h-screen { background: white !important; } .print-area { border: none !important; box-shadow: none !important; } }`}</style>
+        <div className="bg-slate-900 text-white px-6 py-3.5 flex items-center gap-3 no-print">
+          <div className="w-7 h-7 rounded bg-amber-500 flex items-center justify-center text-slate-900 font-black text-sm">T</div>
+          <span className="font-bold tracking-tight">Tandom Studio</span>
+          <span className="text-xs text-slate-400">Floor Planning</span>
+          <div className="ml-auto flex items-center gap-3">
+            {session?.user?.email && (
+              <span className="text-xs text-slate-400 flex items-center gap-2 border-l border-slate-700 pl-3">
+                {session.user.email}
+                <button onClick={signOut} className="flex items-center gap-1 text-slate-300 hover:text-white" title="Sign out"><LogOut size={12} /> Sign out</button>
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="p-6 max-w-[1600px] mx-auto">
+          <FloorPlanningModule role={userRole} userId={session?.user?.id} stores={stores} planograms={planograms} />
+        </div>
+      </div>
     );
   }
 
@@ -16150,6 +16180,7 @@ function AppContent({ session }) {
           {isPlanner && <TabButton active={tab === "resetImpact"} onClick={() => setTab("resetImpact")} icon={TrendingUp}>Reset Impact</TabButton>}
           <TabButton active={tab === "storeFeedback"} onClick={() => setTab("storeFeedback")} icon={AlertTriangle}>Store Feedback</TabButton>
           {isPlanner && <TabButton active={tab === "compliance"} onClick={() => setTab("compliance")} icon={Eye}>Compliance</TabButton>}
+          {canSeeFloorPlanning && <TabButton active={tab === "floorPlanning"} onClick={() => setTab("floorPlanning")} icon={Grid3x3}>Floor Planning</TabButton>}
           {isPlanner && <TabButton active={tab === "resetSchedule"} onClick={() => setTab("resetSchedule")} icon={CalendarDays}>Reset Schedule</TabButton>}
           {isPlanner && <TabButton active={tab === "execution"} onClick={() => setTab("execution")} icon={Mail} badge={openEscalations}>Execution Monitoring</TabButton>}
           {isAdmin && <TabButton active={tab === "usage"} onClick={() => setTab("usage")} icon={Users}>Usage</TabButton>}
@@ -16265,6 +16296,8 @@ function AppContent({ session }) {
             performance={performance}
             productSchema={productSchema}
           />
+        ) : tab === "floorPlanning" && canSeeFloorPlanning ? (
+          <FloorPlanningModule role={userRole} userId={session?.user?.id} stores={stores} planograms={planograms} />
         ) : tab === "usage" && isAdmin ? (
           <UsageView />
         ) : tab === "resetImpact" && isPlanner ? (

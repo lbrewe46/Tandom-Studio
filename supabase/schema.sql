@@ -582,8 +582,7 @@ alter table profiles add column if not exists regions text[] not null default '{
 alter table profiles drop constraint if exists profiles_role_check;
 alter table profiles add constraint profiles_role_check
   check (role in ('admin', 'category_manager', 'regional_manager', 'event_planner', 'store_associate', 'floor_planner', 'store_design'));
--- floor_planner and store_design are for Floor Planning (built in phases; see src/lib/floorplan/access.js). They are allowed here so the
--- database is ready, but nobody can be invited into them yet: manage-users and the Users list do not offer them until the editor ships.
+-- floor_planner and store_design are for Floor Planning (see src/lib/floorplan/access.js). Admins can invite people into them from the Users list.
 
 -- The store ids the signed-in user is scoped to: [] when they have none, NULL for roles that aren't store-scoped.
 create or replace function current_user_store_ids()
@@ -628,14 +627,14 @@ $$ language plpgsql security definer set search_path = public;
 drop policy if exists "Any role can read stores" on stores;
 drop policy if exists "Role-scoped read stores" on stores;
 create policy "Role-scoped read stores" on stores for select to authenticated using (
-  current_user_role() in ('admin', 'category_manager', 'event_planner')
+  current_user_role() in ('admin', 'category_manager', 'event_planner', 'floor_planner', 'store_design')
   or (is_store_scoped_user() and id = any(coalesce(current_user_store_ids(), '{}')))
 );
 
 drop policy if exists "Any role can read planograms" on planograms;
 drop policy if exists "Role-scoped read planograms" on planograms;
 create policy "Role-scoped read planograms" on planograms for select to authenticated using (
-  current_user_role() in ('admin', 'category_manager', 'event_planner')
+  current_user_role() in ('admin', 'category_manager', 'event_planner', 'floor_planner')
   or (is_store_scoped_user() and coalesce(data->>'status', 'wip') <> 'wip'
       and (data->'storeIds') ?| coalesce(current_user_store_ids(), '{}'))
 );
@@ -927,3 +926,132 @@ create trigger stamp_assortment_plan before insert or update on assortment_plans
 
 -- Plans can be tied to an Event Planner event (events live in app_settings 'settings:events'); versions take its start date.
 alter table assortment_plans add column if not exists event_id text;
+
+-- ------------------------------------------------------------------
+-- Floor Planning: blueprints (the store design team's drawing) and floor plans (category blocks and planograms built on it)
+-- ------------------------------------------------------------------
+-- A blueprint is one imported drawing: its gondolas, sections and coolers (all inches) plus a compact copy of the line work to draw under
+-- the plan. A floor plan copies the gondolas it needs, so editing a plan never changes the blueprint. Statuses: the app stores wip, approved
+-- and historical; Pending and Live are worked out from the event date and the Pending setting (app_settings 'settings:floorplan'), the same way
+-- planograms behave, so a plan goes Live on its date without anyone saving it.
+create table if not exists blueprints (
+  id text primary key,
+  store_id text,
+  name text not null check (length(btrim(name)) > 0),
+  data jsonb not null,
+  created_by uuid references auth.users(id) on delete set null,
+  created_at timestamptz not null default now(),
+  updated_by uuid references auth.users(id) on delete set null,
+  updated_at timestamptz not null default now()
+);
+create index if not exists blueprints_store_idx on blueprints (store_id);
+
+create table if not exists floor_plans (
+  id text primary key,
+  store_id text,                       -- null = a template (a format's starting layout)
+  name text not null check (length(btrim(name)) > 0),
+  status text not null default 'wip' check (status in ('wip', 'approved', 'pending', 'live', 'historical')),
+  event_date date,
+  blueprint_id text,
+  data jsonb not null,                 -- { gondolas, blocks, placements, paths, entrance, flowPath, ... } (see src/lib/floorplan/model.js)
+  created_by uuid references auth.users(id) on delete set null,
+  created_at timestamptz not null default now(),
+  updated_by uuid references auth.users(id) on delete set null,
+  updated_at timestamptz not null default now(),
+  approved_by uuid references auth.users(id) on delete set null,
+  approved_at timestamptz
+);
+create index if not exists floor_plans_store_idx on floor_plans (store_id, status, event_date);
+
+alter table blueprints enable row level security;
+alter table floor_plans enable row level security;
+
+create or replace function floorplan_pending_lead_days() returns integer
+language sql stable security definer set search_path = public as $$
+  select coalesce((select nullif(value->>'pendingLeadDays', '')::integer from app_settings where key = 'settings:floorplan'), 21)
+$$;
+
+-- Stores (and regional managers for their stores) see a plan only when it is Approved and its Pending window has opened, or later.
+create or replace function floorplan_visible_to_store_user(p_store text, p_status text, p_event date) returns boolean
+language sql stable security definer set search_path = public as $$
+  select p_store is not null and p_store = any(coalesce(current_user_store_ids(), '{}'))
+     and p_status in ('approved', 'pending', 'live') and p_event is not null
+     and current_date >= p_event - floorplan_pending_lead_days()
+$$;
+
+drop policy if exists "Read floor plans" on floor_plans;
+create policy "Read floor plans" on floor_plans for select to authenticated using (
+  current_user_role() in ('admin', 'floor_planner', 'category_manager', 'store_design')
+  or (is_store_scoped_user() and floorplan_visible_to_store_user(store_id, status, event_date))
+);
+drop policy if exists "Floor Planners create floor plans" on floor_plans;
+create policy "Floor Planners create floor plans" on floor_plans for insert to authenticated
+  with check (current_user_role() in ('admin', 'floor_planner'));
+-- Category Managers may only approve or return a plan; the trigger below stops them changing its content.
+drop policy if exists "Floor Planners and approvers update floor plans" on floor_plans;
+create policy "Floor Planners and approvers update floor plans" on floor_plans for update to authenticated
+  using (current_user_role() in ('admin', 'floor_planner', 'category_manager'))
+  with check (current_user_role() in ('admin', 'floor_planner', 'category_manager'));
+drop policy if exists "Floor Planners delete floor plans" on floor_plans;
+create policy "Floor Planners delete floor plans" on floor_plans for delete to authenticated
+  using (current_user_role() in ('admin', 'floor_planner') and status in ('wip', 'historical'));
+
+drop policy if exists "Read blueprints" on blueprints;
+create policy "Read blueprints" on blueprints for select to authenticated using (
+  current_user_role() in ('admin', 'floor_planner', 'category_manager', 'store_design')
+  or (is_store_scoped_user() and exists (select 1 from floor_plans fp where fp.blueprint_id = blueprints.id and floorplan_visible_to_store_user(fp.store_id, fp.status, fp.event_date)))
+);
+drop policy if exists "Design team and Floor Planners write blueprints" on blueprints;
+create policy "Design team and Floor Planners write blueprints" on blueprints for insert to authenticated
+  with check (current_user_role() in ('admin', 'floor_planner', 'store_design'));
+drop policy if exists "Design team and Floor Planners update blueprints" on blueprints;
+create policy "Design team and Floor Planners update blueprints" on blueprints for update to authenticated
+  using (current_user_role() in ('admin', 'floor_planner', 'store_design'))
+  with check (current_user_role() in ('admin', 'floor_planner', 'store_design'));
+drop policy if exists "Floor Planners delete blueprints" on blueprints;
+create policy "Floor Planners delete blueprints" on blueprints for delete to authenticated
+  using (current_user_role() in ('admin', 'floor_planner'));
+
+create or replace function stamp_floorplan_row() returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if tg_op = 'INSERT' then new.created_by := coalesce(auth.uid(), new.created_by); new.created_at := now(); end if;
+  if tg_op = 'UPDATE' then new.created_by := old.created_by; new.created_at := old.created_at; end if;
+  new.updated_by := coalesce(auth.uid(), new.updated_by); new.updated_at := now();
+  return new;
+end $$;
+drop trigger if exists stamp_blueprint on blueprints;
+create trigger stamp_blueprint before insert or update on blueprints for each row execute function stamp_floorplan_row();
+drop trigger if exists stamp_floor_plan on floor_plans;
+create trigger stamp_floor_plan before insert or update on floor_plans for each row execute function stamp_floorplan_row();
+
+-- Who may change what on a floor plan (service-role and SQL-editor changes have no auth.uid() and pass):
+--   * Floor Planner / Admin edit content. Editing an Approved plan sends it back to WIP, so what was approved is what goes Live.
+--   * Only Admin or Category Manager approve. A Category Manager cannot approve a plan they created; an Admin can (small teams).
+--   * A Category Manager can approve or return a plan but never edit its content.
+create or replace function guard_floor_plan_write() returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  r text := current_user_role();
+  content_changed boolean;
+begin
+  if auth.uid() is null then return new; end if;
+  if tg_op = 'INSERT' then
+    if new.status <> 'wip' then raise exception 'A new floor plan starts as WIP'; end if;
+    return new;
+  end if;
+  content_changed := (new.name, new.store_id, new.event_date, new.blueprint_id, new.data) is distinct from (old.name, old.store_id, old.event_date, old.blueprint_id, old.data);
+  if r = 'category_manager' and content_changed then
+    raise exception 'Category Managers can approve or return a floor plan but not change it';
+  end if;
+  if new.status = 'approved' and old.status is distinct from 'approved' then
+    if r not in ('admin', 'category_manager') then raise exception 'Only an Admin or Category Manager approves a floor plan'; end if;
+    if r = 'category_manager' and old.created_by = auth.uid() then raise exception 'You cannot approve a floor plan you created'; end if;
+    new.approved_by := auth.uid(); new.approved_at := now();
+  elsif old.status = 'approved' and new.status = 'approved' and content_changed then
+    new.status := 'wip'; new.approved_by := null; new.approved_at := null;
+  elsif new.status = 'wip' and old.status is distinct from 'wip' then
+    new.approved_by := null; new.approved_at := null;
+  end if;
+  return new;
+end $$;
+drop trigger if exists guard_floor_plan_write on floor_plans;
+create trigger guard_floor_plan_write before insert or update on floor_plans for each row execute function guard_floor_plan_write();

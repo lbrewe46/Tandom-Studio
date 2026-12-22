@@ -69,7 +69,7 @@ export function makeGondola({ id, label = "", kind = "gondola", sections, length
 }
 
 // spans: ordered [{ gondolaId, from, to }] where from..to are 0-based section indexes, inclusive. A block that wraps has several.
-export const makeBlock = ({ id, name, level = "category", spans = [], role, zone } = {}) => ({ id: id || uid("b"), name: name || "", level, spans, role: role || undefined, zone: zone || undefined });
+export const makeBlock = ({ id, name, level = "category", spans = [], role, zone, color } = {}) => ({ id: id || uid("b"), name: name || "", level, spans, role: role || undefined, zone: zone || undefined, color: color || undefined });
 
 // A planogram placed on a block, in order along the block. widthIn is the planogram's width. `exists: false` marks a proposed size to be drafted.
 export const makePlacement = ({ id, blockId, planogramId, widthIn, name = "", exists = true, sectionWidthsIn } = {}) => ({
@@ -107,6 +107,14 @@ export function promoteToLive(plans, planId) {
     if (p.storeId === target.storeId && p.status === "live") return { ...p, status: "historical" };
     return p;
   });
+}
+// Effective status of every plan as of `today`, with one Live per store: if several plans have reached their event date, the one with the
+// latest event date is Live and the earlier ones show as Historical. Plans are not changed in the database by this; it is how they are shown.
+export function resolveStatuses(plans, today, settings) {
+  const rows = (plans || []).map((p) => ({ ...p, effectiveStatus: effectiveFloorplanStatus(p, today, settings) }));
+  const newest = {};
+  for (const p of rows) if (p.effectiveStatus === "live" && p.storeId) { const cur = newest[p.storeId]; if (!cur || (p.eventDate || "") > (cur.eventDate || "")) newest[p.storeId] = p; }
+  return rows.map((p) => (p.effectiveStatus === "live" && p.storeId && newest[p.storeId] !== p ? { ...p, effectiveStatus: "historical" } : p));
 }
 export const liveFloorPlans = (plans) => {
   const seen = {};

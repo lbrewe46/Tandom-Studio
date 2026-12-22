@@ -48,11 +48,11 @@ let n = 0; const ok = (m) => console.log(`ok ${++n} - ${m}`);
   assert.equal(plan.findings.find((f) => f.storeId === "a").daysOverdue, 3); assert.equal(plan.escalations.length, 1); assert.equal(plan.escalations[0].storeId, "b"); ok("below the threshold: reminder only; escalate once stuck/overdue long enough");
 }
 {
-  const plan = planExecutionFollowup({ today: TODAY, stores, planograms: [pg({ eventDate: "2026-12-01", status: "approved", storeIds: ["a", "b"], execution: { a: { status: "partially_completed", updatedAt: "2026-10-18T00:00:00Z" }, b: { status: "partially_completed", updatedAt: "2026-10-10T00:00:00Z" } } })] });
+  const plan = planExecutionFollowup({ today: TODAY, stores, planograms: [pg({ eventDate: "2099-12-01", status: "approved", storeIds: ["a", "b"], execution: { a: { status: "partially_completed", updatedAt: "2026-10-18T00:00:00Z" }, b: { status: "partially_completed", updatedAt: "2026-10-10T00:00:00Z" } } })] });
   assert.equal(plan.findings.length, 0); ok("approved but not pending/live yet: ignored");
 }
 {
-  const plan = planExecutionFollowup({ today: TODAY, stores, planograms: [pg({ eventDate: "2026-12-25", storeIds: ["a", "b"], status: "pending", execution: { a: { status: "partially_completed", updatedAt: "2026-10-18T00:00:00Z" }, b: { status: "partially_completed", updatedAt: "2026-10-10T00:00:00Z" } } })] });
+  const plan = planExecutionFollowup({ today: TODAY, stores, planograms: [pg({ eventDate: "2099-12-25", storeIds: ["a", "b"], status: "pending", execution: { a: { status: "partially_completed", updatedAt: "2026-10-18T00:00:00Z" }, b: { status: "partially_completed", updatedAt: "2026-10-10T00:00:00Z" } } })] });
   assert.deepEqual(plan.findings.map((f) => f.storeId), ["b"]); assert.equal(plan.findings[0].kind, "stuck"); ok("stuck in Partially Completed (>3 days) is flagged even before the due date; 2 days is not");
 }
 {

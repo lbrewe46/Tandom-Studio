@@ -44,5 +44,5 @@ export function visibleFloorPlans(user, plans, { today, settings, stores } = {})
 
 // Only Floor Planners (and Admin) edit; a plan is read-only to everyone once it is Live or Historical (edit a new version instead).
 export function canEditPlan(user, plan) { return can(user?.role, "floorplan.edit") && ["wip", "approved"].includes(plan?.status || "wip"); }
-// A person cannot approve a plan they built.
-export function canApprovePlan(user, plan) { return can(user?.role, "floorplan.approve") && plan?.createdBy !== user?.id; }
+// A person cannot approve a plan they built, except an Admin (one person often holds every role in a small team).
+export function canApprovePlan(user, plan) { return can(user?.role, "floorplan.approve") && (user?.role === "admin" || plan?.createdBy !== user?.id); }

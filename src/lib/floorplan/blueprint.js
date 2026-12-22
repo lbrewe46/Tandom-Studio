@@ -35,16 +35,23 @@ export function parseFixtureLabel(text) {
 
 // Match fixture outlines (axis-aligned boxes: { id, x0, y0, x1, y1 }) to labels ({ text, x, y }). A label belongs to the nearest outline
 // that is no farther than maxDistIn away; an outline with no label is returned unmatched for the Floor Planner. A label is used once.
-export function matchLabels(outlines, labels, { maxDistIn = 90 } = {}) {
+export function matchLabels(outlines, labels, { maxDistIn = 90, lengthTolerance = 0.15 } = {}) {
   const dist = (o, l) => { const dx = Math.max(o.x0 - l.x, 0, l.x - o.x1), dy = Math.max(o.y0 - l.y, 0, l.y - o.y1); return Math.hypot(dx, dy); };
+  const parsedOf = new Map(labels.map((l) => [l, parseFixtureLabel(l.text)]));
   const pairs = [];
-  for (const o of outlines) for (const l of labels) { const d = dist(o, l); if (d <= maxDistIn) pairs.push({ o, l, d }); }
-  pairs.sort((a, b) => a.d - b.d);
+  for (const o of outlines) for (const l of labels) {
+    const d = dist(o, l); if (d > maxDistIn) continue;
+    // a label that states a length belongs to the outline of about that length: prefer those over a nearer piece that is the wrong size
+    const want = parsedOf.get(l)?.lengthIn, drawn = Math.max(o.x1 - o.x0, o.y1 - o.y0);
+    const off = want && drawn > 0 ? Math.abs(Math.log(want / drawn)) : 0;
+    pairs.push({ o, l, d, rank: d + (off > Math.log(1 + lengthTolerance) ? maxDistIn : 0) });
+  }
+  pairs.sort((a, b) => a.rank - b.rank);
   const usedO = new Set(), usedL = new Set(), matched = [];
   for (const p of pairs) {
     if (usedO.has(p.o.id) || usedL.has(p.l)) continue;
     usedO.add(p.o.id); usedL.add(p.l);
-    matched.push({ outlineId: p.o.id, label: p.l.text, parsed: parseFixtureLabel(p.l.text), distIn: Math.round(p.d * 10) / 10 });
+    matched.push({ outlineId: p.o.id, label: p.l.text, parsed: parsedOf.get(p.l), distIn: Math.round(p.d * 10) / 10 });
   }
   return { matched, unmatchedOutlines: outlines.filter((o) => !usedO.has(o.id)).map((o) => o.id), unusedLabels: labels.filter((l) => !usedL.has(l)).map((l) => l.text) };
 }
@@ -57,6 +64,10 @@ export function gondolaFromOutline(outline, parsed, { sectionIn = STANDARD_SECTI
   const notes = [];
   if (parsed?.lengthIn && Math.abs(parsed.lengthIn - long) > lengthToleranceIn) notes.push({ type: "label_vs_drawing", labelIn: parsed.lengthIn, drawnIn: Math.round(long * 10) / 10 });
   const doors = parsed?.doors;
+  if (doors && long / doors < 18) { // the outline is a fragment: use a typical 30 in door and say so
+    notes.push({ type: "doors_outline_too_short", doors, drawnIn: Math.round(long * 10) / 10, usedIn: doors * 30 });
+    return { gondola: makeGondola({ id: outline.id, label: parsed.text, kind: parsed.kind || "freezer", sections: Array.from({ length: doors }, () => 30), heightIn: parsed.heightIn || 78, depthIn: 36, x: outline.x0, y: outline.y0, angle: horizontal ? 0 : 90 }), notes };
+  }
   const g = doors
     ? makeGondola({ id: outline.id, label: parsed.text, kind: parsed.kind || "freezer", sections: Array.from({ length: doors }, () => long / doors), heightIn: parsed.heightIn || 78, depthIn: Math.min(w, h), x: outline.x0, y: outline.y0, angle: horizontal ? 0 : 90 })
     : makeGondola({ id: outline.id, label: parsed?.text || "", kind: parsed?.kind || "gondola", lengthIn, sectionIn, heightIn: parsed?.heightIn || 66, depthIn: parsed?.depthIn || Math.min(w, h), x: outline.x0, y: outline.y0, angle: horizontal ? 0 : 90 });
