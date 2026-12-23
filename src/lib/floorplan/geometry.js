@@ -1,6 +1,6 @@
 // Floor planning geometry: block lengths, laying planograms out along a block (including wraps onto the next gondola),
 // walking a fixed path, planogram-section versus physical-section matching, and the integrity checks on a plan.
-import { gondolaById, blockById, gondolaLengthIn, mergeFloorplanSettings } from "./model.js";
+import { gondolaById, gondolaRuns, blockById, gondolaLengthIn, mergeFloorplanSettings } from "./model.js";
 
 const EPS = 1e-6;
 
@@ -130,7 +130,7 @@ export function validateFloorPlan(plan, settings) {
     }
   }
   for (const p of plan.placements || []) if (!blockById(plan, p.blockId)) issues.push({ type: "placement_without_block", placementId: p.id });
-  for (const g of plan.gondolas || []) {
+  for (const g of gondolaRuns(plan)) {
     const unassigned = g.sections.filter((x) => !used.has(x.id));
     if (unassigned.length) issues.push({ type: "unassigned_sections", gondolaId: g.id, count: unassigned.length, lengthIn: unassigned.reduce((n, x) => n + x.widthIn, 0) });
   }

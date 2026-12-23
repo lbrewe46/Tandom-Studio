@@ -13,7 +13,7 @@ import {
   safeGet, safeSet, safeDelete, loadIndexed, saveIndexed, deleteIndexed, waitForPendingWrites,
   loadPendingProposals, reviewProposal, loadProfileNames, loadActivity, loadProposal, applyProposal, invokeEdgeFunction,
   loadResetImpacts, loadEscalations, resolveEscalation, loadUsageMetrics,
-  loadAssortmentPlans, saveAssortmentPlan, deleteAssortmentPlan, loadApprovedAssortmentProposals, loadProposalsByIds,
+  loadFloorPlansForRequests, loadAssortmentPlans, saveAssortmentPlan, deleteAssortmentPlan, loadApprovedAssortmentProposals, loadProposalsByIds,
 } from "./lib/db.js";
 import { spaceFit, createFitCache } from "../supabase/functions/_shared/space-fit.js";
 import { downloadPack } from "./lib/pack-pptx.js";
@@ -21,6 +21,7 @@ import { PLAN_STATUSES, buildPack, contextRows, storeGroups, planStatusLabel, pl
 import { startUsageTracking } from "./lib/usage.js";
 import FloorPlanningModule from "./FloorPlanning.jsx";
 import { can as canFloorplan } from "./lib/floorplan/access.js";
+import { resizeRequestsAcrossPlans } from "./lib/floorplan/link.js";
 import { LABOR_STANDARD_FIELDS, LABOR_POOLS, mergeLaborSettings, countResetChanges, estimateResetHours, blackoutRanges, buildResetJobs, scheduleResets, laborCalibration, scaleStandards } from "./lib/labor.js";
 import { buildStoreOrderList } from "./lib/orders.js";
 import { planStoreImport, storeTemplateHeaders } from "./lib/store-import.js";
@@ -5949,6 +5950,7 @@ function PlanogramList({ planograms, stores, products, fixtures, productSchema, 
         />
       )}
 
+      <FloorPlanResizeQueue planograms={planograms} stores={stores} onOpen={onOpen} />
       <ResetDraftQueue planograms={planograms} proposals={proposals} profileNames={profileNames} currentUserId={currentUserId} onOpenDraft={onOpen} onOpenProposal={onOpenProposal} />
 
       {planograms.length > 0 && (
@@ -8889,6 +8891,60 @@ function buildResetDraftQueue(planograms, proposals) {
     .map((r) => ({ kind: "proposal", planogram: planograms.find((p) => p.id === r.target_id), proposal: r, score: r.score ?? 100 }))
     .filter((item) => item.planogram); // its source planogram was deleted: nothing left to review against
   return [...drafts, ...fresh].sort((a, b) => a.score - b.score);
+}
+
+// Planograms that saved floor plans need resized: one row per planogram and target size, with the floor plans and stores behind it.
+// Worked out from the plans as they are now, so a request goes away by itself once the floor plan or the planogram is fixed.
+// A planner drafts the new size with the usual Minor or Major Reset buttons on the planogram, or builds it by hand.
+function FloorPlanResizeQueue({ planograms, stores, onOpen }) {
+  const [state, setState] = useState({ loaded: false, rows: [] });
+  const [open, setOpen] = useState(() => { try { return window.localStorage.getItem("tandom:floorResizeOpen") === "1"; } catch (e) { return false; } });
+  const [expanded, setExpanded] = useState(null);
+  const load = useCallback(() => { loadFloorPlansForRequests().then((r) => setState({ loaded: true, rows: r.ok ? r.rows : [] })); }, []);
+  useEffect(() => { load(); }, [load]);
+  const today = new Date().toISOString().slice(0, 10);
+  const requests = React.useMemo(() => resizeRequestsAcrossPlans(state.rows, planograms, { today }), [state.rows, planograms, today]);
+  const storeName = (id) => { const st = (stores || []).find((x) => x.id === id); return st ? (st.name || st.id) : id || "no store"; };
+  if (!requests.length) return null;
+  const toggleOpen = () => setOpen((v) => { const n = !v; try { window.localStorage.setItem("tandom:floorResizeOpen", n ? "1" : "0"); } catch (e) { /* ignore */ } return n; });
+  const ft = (n) => `${Math.round((n / 12) * 100) / 100} ft`;
+  const total = requests.reduce((n, r) => n + r.plans.length, 0);
+  return (
+    <div className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-2.5 mb-4">
+      <button onClick={toggleOpen} className="w-full flex items-center gap-2 text-left">
+        <Grid3x3 size={15} className="text-amber-900" />
+        <span className="text-sm font-semibold text-amber-900">Floor plan resize requests</span>
+        <span className="text-xs text-amber-800">{requests.length} planogram size{requests.length === 1 ? "" : "s"} · {total} floor plan block{total === 1 ? "" : "s"}</span>
+        <span className="ml-auto text-amber-800">{open ? <ChevronUp size={16} /> : <ChevronDown size={16} />}</span>
+      </button>
+      {open && (
+        <div className="mt-2">
+          <p className="text-xs text-amber-800 mb-2">Blocks on saved floor plans (not retired) whose planogram isn't the length of the block. Earliest event date first. Draft the new size from the planogram, or build it by hand; the request clears once the floor plan uses a planogram of the right size.</p>
+          <div className="divide-y divide-amber-100 bg-white rounded-md border border-amber-100 max-h-72 overflow-y-auto">
+            {requests.map((r) => (
+              <div key={r.key} className="px-3 py-2">
+                <div className="flex items-center gap-3">
+                  <button className="flex-1 min-w-0 text-left" onClick={() => setExpanded(expanded === r.key ? null : r.key)}>
+                    <span className="block text-sm font-medium text-slate-800 truncate">{r.planogramName} <span className="text-slate-400 font-normal">{ft(r.fromIn)} → {ft(r.toIn)}</span></span>
+                    <span className="block text-[10px] text-slate-400">{r.plans.length} floor plan block{r.plans.length === 1 ? "" : "s"}{r.earliestDate ? ` · earliest event ${r.earliestDate}` : ""}</span>
+                  </button>
+                  <span className={`text-[10px] font-medium rounded-full px-2 py-0.5 border shrink-0 ${r.toBeDrafted ? "bg-amber-100 text-amber-800 border-amber-300" : "bg-emerald-50 text-emerald-700 border-emerald-300"}`}>{r.toBeDrafted ? "new size to draft" : "size exists"}</span>
+                  {r.planogramId && <button className="text-xs font-semibold text-blue-700 hover:underline shrink-0" onClick={() => onOpen(r.planogramId)}>Open planogram</button>}
+                </div>
+                {expanded === r.key && (
+                  <div className="mt-1.5 text-[11px] text-slate-600 space-y-0.5">
+                    {r.plans.map((p, i) => <div key={i}>{p.planName || "Floor plan"} · {storeName(p.storeId)} · {p.blockName} · {p.status}{p.eventDate ? ` · ${p.eventDate}` : ""}</div>)}
+                    {r.options.length > 0 && <div className="text-slate-400">Nearest library sizes: {r.options.slice(0, 3).map((o) => `${o.name} (${ft(o.widthIn)})`).join(", ")}</div>}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+          <button className="mt-1.5 text-xs text-amber-800 underline" onClick={load}>Refresh</button>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function ResetDraftQueue({ planograms, proposals, profileNames, currentUserId, onOpenDraft, onOpenProposal }) {

@@ -1,6 +1,6 @@
 // Floor plan editor operations (pure, no React): draw sections, build category blocks, place planograms, add things up.
 // Every function returns a NEW plan; the screen keeps the history for undo. Geometry is in inches; y points up (CAD style).
-import { makeBlock, makePlacement, makeGondola, makeFloorPlan, gondolaLengthIn, gondolaById, blockById, BLOCK_LEVELS } from "./model.js";
+import { makeBlock, makePlacement, makeGondola, makeFloorPlan, gondolaLengthIn, gondolaById, gondolaRuns, isDoubleSided, runParentId, SIDE_B, blockById, BLOCK_LEVELS } from "./model.js";
 import { layoutPlacements, blockLengthIn } from "./geometry.js";
 import { parseFixtureLabel } from "./blueprint.js";
 
@@ -42,7 +42,7 @@ export function sectionOwners(plan) {
 
 // Turn picked sections ([{gondolaId, idx}]) into spans: runs of neighbouring sections per gondola, in the order of the plan's gondolas.
 export function spansFromSections(plan, refs) {
-  const order = new Map((plan.gondolas || []).map((g, i) => [g.id, i]));
+  const order = new Map(gondolaRuns(plan).map((g, i) => [g.id, i]));
   const by = new Map();
   for (const r of refs) { if (!by.has(r.gondolaId)) by.set(r.gondolaId, new Set()); by.get(r.gondolaId).add(r.idx); }
   const spans = [];
@@ -116,19 +116,25 @@ export function deleteBlock(plan, blockId) {
 }
 
 // ---------- placements (planograms on a block) ----------
-export function addPlacement(plan, { blockId, planogramId = null, name = "", widthIn, exists = true, id } = {}) {
+export function addPlacement(plan, { blockId, planogramId = null, name = "", widthIn, exists = true, id, sectionWidthsIn } = {}) {
   if (!blockById(plan, blockId)) return { ok: false, error: "unknown_block", plan };
   const w = Number(widthIn);
   if (!(w > 0)) return { ok: false, error: "width_required", plan };
-  const p = makePlacement({ id: id || uid("pl"), blockId, planogramId, widthIn: w, exists });
+  const p = makePlacement({ id: id || uid("pl"), blockId, planogramId, widthIn: w, exists, sectionWidthsIn });
   p.name = name;
   return { ok: true, placement: p, plan: { ...plan, placements: [...(plan.placements || []), p] } };
+}
+// Point a placement at another planogram from the library (a different size, say), keeping its place in the block.
+export function replacePlacementPlanogram(plan, placementId, lib) {
+  if (!(plan.placements || []).some((p) => p.id === placementId)) return { ok: false, error: "unknown_placement", plan };
+  if (!lib || !(lib.widthIn > 0)) return { ok: false, error: "width_required", plan };
+  return { ok: true, plan: { ...plan, placements: plan.placements.map((p) => p.id === placementId ? { ...p, planogramId: lib.id, name: lib.name, widthIn: lib.widthIn, sectionWidthsIn: lib.sectionWidthsIn, exists: true } : p) } };
 }
 export function removePlacement(plan, placementId) { return { ok: true, plan: { ...plan, placements: (plan.placements || []).filter((p) => p.id !== placementId) } }; }
 export function updatePlacement(plan, placementId, patch) {
   const w = "widthIn" in patch ? Number(patch.widthIn) : undefined;
   if (w !== undefined && !(w > 0)) return { ok: false, error: "width_required", plan };
-  return { ok: true, plan: { ...plan, placements: plan.placements.map((p) => p.id === placementId ? { ...p, ...(w !== undefined ? { widthIn: w } : {}), ...("name" in patch ? { name: patch.name } : {}) } : p) } };
+  return { ok: true, plan: { ...plan, placements: plan.placements.map((p) => p.id === placementId ? { ...p, ...(w !== undefined ? { widthIn: w, sectionWidthsIn: patch.sectionWidthsIn } : {}), ...("name" in patch ? { name: patch.name } : {}) } : p) } };
 }
 // Planograms in a block sit left to right in this order.
 export function movePlacement(plan, placementId, dir) {
@@ -171,7 +177,7 @@ export function totalsByName(plan) {
   const rows = [...agg.values()].sort((a, b) => b.lengthIn - a.lengthIn);
   const owners = sectionOwners(plan);
   let unassignedIn = 0, totalIn = 0;
-  for (const g of plan.gondolas || []) g.sections.forEach((s, i) => { totalIn += s.widthIn; if (!owners.has(secKey(g.id, i))) unassignedIn += s.widthIn; });
+  for (const g of gondolaRuns(plan)) g.sections.forEach((s, i) => { totalIn += s.widthIn; if (!owners.has(secKey(g.id, i))) unassignedIn += s.widthIn; });
   return { rows, unassignedIn, totalIn };
 }
 
@@ -179,26 +185,107 @@ export function totalsByName(plan) {
 export function addGondola(plan, spec) {
   const lengthIn = Number(spec.lengthIn);
   if (!(lengthIn > 0) && !Array.isArray(spec.sections)) return { ok: false, error: "length_required", plan };
-  const g = makeGondola({ id: spec.id || uid("g"), label: spec.label || "", kind: spec.kind || "gondola", lengthIn, sections: spec.sections, sectionIn: Number(spec.sectionIn) > 0 ? Number(spec.sectionIn) : undefined, heightIn: spec.heightIn, depthIn: spec.depthIn || 24, x: spec.x || 0, y: spec.y || 0, angle: spec.angle === 90 ? 90 : 0 });
+  const g = makeGondola({ id: spec.id || uid("g"), label: spec.label || "", kind: spec.kind || "gondola", lengthIn, sections: spec.sections, sectionIn: Number(spec.sectionIn) > 0 ? Number(spec.sectionIn) : undefined, heightIn: spec.heightIn, depthIn: spec.depthIn || 24, x: spec.x || 0, y: spec.y || 0, angle: spec.angle === 90 ? 90 : 0, doubleSided: !!spec.doubleSided });
   return { ok: true, gondola: g, plan: { ...plan, gondolas: [...(plan.gondolas || []), g] } };
 }
+// A locked gondola keeps its position, direction and size until someone unlocks it. Everything that comes from a blueprint starts locked,
+// because the store design team owns where fixtures stand. Names and types can still be edited.
+const lockedFail = (plan) => ({ ok: false, error: "gondola_locked", plan });
+const gOf = (plan, id) => (plan.gondolas || []).find((g) => g.id === id);
+const mapG = (plan, id, fn) => ({ ...plan, gondolas: plan.gondolas.map((g) => (g.id === id ? fn(g) : g)) });
+export function snapIn(v, stepIn = 6) { return Math.round(Number(v) / stepIn) * stepIn + 0; }
+export function setGondolaLocked(plan, gondolaId, locked) {
+  if (!gOf(plan, gondolaId)) return { ok: false, error: "unknown_gondola", plan };
+  return { ok: true, plan: mapG(plan, gondolaId, (g) => ({ ...g, locked: !!locked })) };
+}
 export function updateGondola(plan, gondolaId, patch) {
+  const cur = gOf(plan, gondolaId); if (!cur) return { ok: false, error: "unknown_gondola", plan };
   const out = {};
   if ("label" in patch) out.label = String(patch.label || "");
   if ("kind" in patch) out.kind = patch.kind;
+  const physical = ["x", "y", "angle", "depthIn", "heightIn"].some((k) => k in patch && String(patch[k]) !== String(cur[k] ?? ""));
+  if (cur.locked && physical) return lockedFail(plan);
   for (const k of ["x", "y"]) if (k in patch && Number.isFinite(Number(patch[k]))) out[k] = Number(patch[k]);
   if ("angle" in patch) out.angle = Number(patch.angle) === 90 ? 90 : 0;
   for (const k of ["depthIn", "heightIn"]) if (k in patch) { if (!(Number(patch[k]) > 0)) return { ok: false, error: "width_required", plan }; out[k] = Number(patch[k]); }
-  return { ok: true, plan: { ...plan, gondolas: plan.gondolas.map((g) => (g.id === gondolaId ? { ...g, ...out } : g)) } };
+  return { ok: true, plan: mapG(plan, gondolaId, (g) => ({ ...g, ...out })) };
 }
-export function moveGondola(plan, gondolaId, dx, dy) { return { ok: true, plan: { ...plan, gondolas: plan.gondolas.map((g) => g.id === gondolaId ? { ...g, x: g.x + dx, y: g.y + dy } : g) } }; }
-export function setSectionWidth(plan, gondolaId, idx, widthIn) {
+export function moveGondola(plan, gondolaId, dx, dy) {
+  const cur = gOf(plan, gondolaId); if (!cur) return { ok: false, error: "unknown_gondola", plan };
+  if (cur.locked) return lockedFail(plan);
+  return { ok: true, plan: mapG(plan, gondolaId, (g) => ({ ...g, x: g.x + dx, y: g.y + dy })) };
+}
+// Turn a gondola a quarter turn about the middle of its footprint, so it stays where it is on the floor.
+export function rotateGondola(plan, gondolaId) {
+  const cur = gOf(plan, gondolaId); if (!cur) return { ok: false, error: "unknown_gondola", plan };
+  if (cur.locked) return lockedFail(plan);
+  const b = gondolaBox(cur); const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
+  const turned = { ...cur, angle: cur.angle === 90 || cur.angle === 270 ? 0 : 90, x: 0, y: 0 };
+  const tb = gondolaBox(turned);
+  return { ok: true, plan: mapG(plan, gondolaId, () => ({ ...turned, x: cx - (tb.x1 - tb.x0) / 2, y: cy - (tb.y1 - tb.y0) / 2 })) };
+}
+// Section edits take a run id: "g1" is side A of g1, "g1~B" is side B (see model.js).
+const sectionsKey = (id) => (String(id).endsWith(SIDE_B) ? "sectionsB" : "sections");
+export function setSectionWidth(plan, runId, idx, widthIn) {
+  const cur = gOf(plan, runParentId(runId)); if (!cur) return { ok: false, error: "unknown_gondola", plan };
   const w = Number(widthIn); if (!(w > 0)) return { ok: false, error: "width_required", plan };
-  return { ok: true, plan: { ...plan, gondolas: plan.gondolas.map((g) => g.id === gondolaId ? { ...g, sections: g.sections.map((s, i) => i === idx ? { ...s, widthIn: w } : s) } : g) } };
+  if (cur.locked) return lockedFail(plan);
+  const key = sectionsKey(runId); if (!cur[key]) return { ok: false, error: "unknown_gondola", plan };
+  return { ok: true, plan: mapG(plan, cur.id, (g) => ({ ...g, [key]: g[key].map((s, i) => (i === idx ? { ...s, widthIn: w } : s)) })) };
+}
+const usedBy = (plan, runId, from) => (plan.blocks || []).some((b) => (b.spans || []).some((sp) => sp.gondolaId === runId && sp.to >= from));
+// Add sections to the far end of a side (the end away from its x,y corner).
+export function addSectionsToGondola(plan, runId, { count = 1, widthIn = 48 } = {}) {
+  const cur = gOf(plan, runParentId(runId)); if (!cur) return { ok: false, error: "unknown_gondola", plan };
+  const key = sectionsKey(runId), list = cur[key]; if (!list) return { ok: false, error: "unknown_gondola", plan };
+  const n = Math.floor(Number(count)), w = Number(widthIn);
+  if (!(n >= 1 && n <= 100) || !(w > 0)) return { ok: false, error: "width_required", plan };
+  if (cur.locked) return lockedFail(plan);
+  const tag = key === "sectionsB" ? "b" : "s";
+  let max = 0; for (const s of list) { const m = /-[sb](\d+)$/.exec(s.id || ""); if (m) max = Math.max(max, Number(m[1])); }
+  const add = Array.from({ length: n }, (_, i) => ({ id: `${cur.id}-${tag}${Math.max(max, list.length) + i + 1}`, widthIn: w }));
+  return { ok: true, plan: mapG(plan, cur.id, (g) => ({ ...g, [key]: [...g[key], ...add] })) };
+}
+// Remove sections from the far end of a side. Refused while a category block still covers them (take them off the block first).
+export function removeSectionsFromGondola(plan, runId, count = 1) {
+  const cur = gOf(plan, runParentId(runId)); if (!cur) return { ok: false, error: "unknown_gondola", plan };
+  const key = sectionsKey(runId), list = cur[key]; if (!list) return { ok: false, error: "unknown_gondola", plan };
+  const n = Math.floor(Number(count));
+  if (!(n >= 1) || n >= list.length) return { ok: false, error: "keep_one_section", plan };
+  if (cur.locked) return lockedFail(plan);
+  if (usedBy(plan, runId, list.length - n)) return { ok: false, error: "sections_in_use", plan };
+  return { ok: true, plan: mapG(plan, cur.id, (g) => ({ ...g, [key]: g[key].slice(0, list.length - n) })) };
+}
+// Make a gondola double-sided (side B starts as a copy of side A's section widths) or single-sided again.
+// Going back to one side is refused while a category block sits on side B. Depth stays the whole depth; each side takes half.
+export function setGondolaSides(plan, gondolaId, double) {
+  const cur = gOf(plan, gondolaId); if (!cur) return { ok: false, error: "unknown_gondola", plan };
+  if (cur.locked) return lockedFail(plan);
+  if (double) {
+    if (isDoubleSided(cur)) return { ok: true, plan };
+    return { ok: true, plan: mapG(plan, gondolaId, (g) => ({ ...g, sectionsB: g.sections.map((s, i) => ({ id: `${g.id}-b${i + 1}`, widthIn: s.widthIn })) })) };
+  }
+  if (!isDoubleSided(cur)) return { ok: true, plan };
+  if (usedBy(plan, gondolaId + SIDE_B, 0)) return { ok: false, error: "sections_in_use", plan };
+  return { ok: true, plan: mapG(plan, gondolaId, (g) => { const { sectionsB, ...rest } = g; return rest; }) };
+}
+// An end cap closes one end of a gondola: a small fixture across the end, centred on the gondola's width.
+export function addEndCap(plan, gondolaId, { end = "far", widthIn = 48, depthIn = 24, label } = {}) {
+  const cur = gOf(plan, gondolaId); if (!cur) return { ok: false, error: "unknown_gondola", plan };
+  const b = gondolaBox(cur); const vertical = cur.angle === 90 || cur.angle === 270;
+  const g = makeGondola({ id: uid("g"), label: label || `${cur.label || "Gondola"} end cap`, kind: "endcap", lengthIn: widthIn, sectionIn: widthIn, depthIn, heightIn: cur.heightIn, angle: vertical ? 0 : 90 });
+  const gb = gondolaBox(g);
+  const centreX = (b.x0 + b.x1) / 2, centreY = (b.y0 + b.y1) / 2;
+  let x, y;
+  if (vertical) { x = centreX - (gb.x1 - gb.x0) / 2; y = end === "far" ? b.y1 : b.y0 - (gb.y1 - gb.y0); }
+  else { y = centreY - (gb.y1 - gb.y0) / 2; x = end === "far" ? b.x1 : b.x0 - (gb.x1 - gb.x0); }
+  return { ok: true, gondola: { ...g, x, y }, plan: { ...plan, gondolas: [...plan.gondolas, { ...g, x, y }] } };
 }
 export function removeGondola(plan, gondolaId) {
-  return { ok: true, plan: { ...plan, gondolas: plan.gondolas.filter((g) => g.id !== gondolaId), blocks: (plan.blocks || []).map((b) => ({ ...b, spans: b.spans.filter((s) => s.gondolaId !== gondolaId) })).filter((b) => b.spans.length), placements: (plan.placements || []).filter((p) => (plan.blocks || []).some((b) => b.id === p.blockId && b.spans.some((s) => s.gondolaId !== gondolaId))) } };
+  if (gOf(plan, gondolaId)?.locked) return lockedFail(plan);
+  return { ok: true, plan: { ...plan, gondolas: plan.gondolas.filter((g) => g.id !== gondolaId), blocks: (plan.blocks || []).map((b) => ({ ...b, spans: b.spans.filter((s) => runParentId(s.gondolaId) !== gondolaId) })).filter((b) => b.spans.length), placements: (plan.placements || []).filter((p) => (plan.blocks || []).some((b) => b.id === p.blockId && b.spans.some((s) => runParentId(s.gondolaId) !== gondolaId))) } };
 }
+
 
 // ---------- compact underlay (the drawing under the floor plan) ----------
 const SKIP_UNDERLAY = /(grid|dim|anno|text|defpoints|ceil|light|elec|symb|note|bub|tag|title|hatch|furn|plumb|sprink|fire|lndscp|landscape|site)/i;
@@ -250,6 +337,8 @@ export function blueprintFromImport(result, { id, name, storeId = null, include,
     const nearKind = o.nearText ? (parseFixtureLabel(o.nearText) || {}).kind : null;
     gondolas.push(makeGondola({ id: o.id, label: ov.label != null ? ov.label : (o.nearText || ""), kind: ov.kind || nearKind || o.layerKind || "gondola", lengthIn: ov.lengthIn > 0 ? ov.lengthIn : long, depthIn: Math.min(o.w, o.h), x: o.x0, y: o.y0, angle: o.w >= o.h ? 0 : 90 }));
   }
+  // fixtures from the design team's drawing start locked: they decide where fixtures stand
+  for (let i = 0; i < gondolas.length; i++) gondolas[i] = { ...gondolas[i], locked: true };
   return { id: id || uid("bp"), name: name || fileName || "Blueprint", storeId, fileName, units: result.units.chosen, importedAt: new Date().toISOString(), gondolas, underlay: compactUnderlay(clipToFixtures(result.underlay, gondolas)) };
 }
 

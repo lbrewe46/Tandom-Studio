@@ -54,7 +54,7 @@ const uid = (p) => `${p}${(++_n).toString(36)}${Math.floor(Math.random() * 1e4).
 
 // A gondola made of sections. Give `sections` as widths in inches, or `lengthIn` + `sectionIn` to cut it into equal sections
 // (a remainder becomes a short last section). x, y are the origin in inches; angle is degrees (0, 90, 180, 270 for facing checks).
-export function makeGondola({ id, label = "", kind = "gondola", sections, lengthIn, sectionIn = STANDARD_SECTION_IN, heightIn = 66, depthIn = 24, x = 0, y = 0, angle = 0, doorShelves } = {}) {
+export function makeGondola({ id, label = "", kind = "gondola", sections, lengthIn, sectionIn = STANDARD_SECTION_IN, heightIn = 66, depthIn = 24, x = 0, y = 0, angle = 0, doorShelves, locked, doubleSided = false } = {}) {
   let widths = sections;
   if (!widths) {
     widths = [];
@@ -63,7 +63,8 @@ export function makeGondola({ id, label = "", kind = "gondola", sections, length
   }
   const gid = id || uid("g");
   return {
-    id: gid, label, kind, heightIn, depthIn, x, y, angle,
+    id: gid, label, kind, heightIn, depthIn, x, y, angle, ...(locked ? { locked: true } : {}),
+    ...(doubleSided ? { sectionsB: widths.map((w, i) => ({ id: `${gid}-b${i + 1}`, widthIn: w })) } : {}),
     sections: widths.map((w, i) => ({ id: `${gid}-s${i + 1}`, widthIn: w, shelfCount: Array.isArray(doorShelves) ? doorShelves[i] : undefined })),
   };
 }
@@ -83,7 +84,28 @@ export const makeFloorPlan = ({ id, storeId, name = "", status = "wip", eventDat
   id: id || uid("fp"), storeId: storeId || null, name, status, eventDate, blueprintVersion, gondolas, blocks, placements, paths,
 });
 
-export const gondolaById = (plan, id) => (plan.gondolas || []).find((g) => g.id === id) || null;
+// ---- sides ----
+// A gondola has a left and a right side (called side A and side B) and merchandise can go on both. Side A is the sections in `sections`,
+// side B is the sections in `sectionsB` (absent on a single-sided gondola or wall run). Each side is a "run": it has its own sections and
+// its own category blocks. Blocks point at a run by id: "g1" is side A of g1, "g1~B" is side B. On a double-sided gondola each side
+// takes half the depth. Side A is the near edge (bottom, or left when the gondola runs up and down), side B the far edge.
+export const SIDE_B = "~B";
+export const isDoubleSided = (g) => Array.isArray(g?.sectionsB) && g.sectionsB.length > 0;
+export const runParentId = (id) => (String(id).endsWith(SIDE_B) ? String(id).slice(0, -SIDE_B.length) : String(id));
+export function sideRun(g, side) {
+  if (!isDoubleSided(g)) return side === "B" ? null : g;
+  const half = (g.depthIn || 24) / 2;
+  const vertical = g.angle === 90 || g.angle === 270;
+  if (side === "B") return { ...g, id: g.id + SIDE_B, parentId: g.id, side: "B", sections: g.sectionsB, depthIn: half, x: vertical ? g.x + half : g.x, y: vertical ? g.y : g.y + half };
+  return { ...g, parentId: g.id, side: "A", depthIn: half };
+}
+export const gondolaRuns = (plan) => (plan.gondolas || []).flatMap((g) => (isDoubleSided(g) ? [sideRun(g, "A"), sideRun(g, "B")] : [g]));
+export const gondolaById = (plan, id) => {
+  const g = (plan.gondolas || []).find((x) => x.id === id);
+  if (g) return isDoubleSided(g) ? sideRun(g, "A") : g;
+  const parent = (plan.gondolas || []).find((x) => x.id + SIDE_B === id);
+  return parent && isDoubleSided(parent) ? sideRun(parent, "B") : null;
+};
 export const blockById = (plan, id) => (plan.blocks || []).find((b) => b.id === id) || null;
 export const gondolaLengthIn = (g) => (g?.sections || []).reduce((n, s) => n + s.widthIn, 0);
 

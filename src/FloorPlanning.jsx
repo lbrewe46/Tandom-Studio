@@ -1,14 +1,15 @@
 // Floor Planning: import the store design team's blueprint (DXF), build category blocks on its sections, place planograms on the blocks.
 // The rules (geometry, allocation, adjacency, access) live in src/lib/floorplan and are tested there; this file is the screens.
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
-import { Plus, Trash2, ArrowLeft, Save, Upload, AlertTriangle, RefreshCw, Check, ZoomIn, ZoomOut, Maximize2, Undo2, Redo2, Printer, X, ChevronDown, ChevronUp, Crosshair, TrendingUp } from "lucide-react";
+import { Plus, Trash2, ArrowLeft, Save, Upload, AlertTriangle, RefreshCw, Check, ZoomIn, ZoomOut, Maximize2, Undo2, Redo2, Printer, X, ChevronDown, ChevronUp, Crosshair, TrendingUp, Download, Lock, Unlock, RotateCw, Move } from "lucide-react";
 import {
   can, canEditPlan, canApprovePlan, resolveStatuses, feetLabel, GONDOLA_KINDS, BLOCK_LEVELS, ROLE_TAGS, gondolaLengthIn, gondolaById, blockById,
-  readBlueprint, parseFixtureLabel, blueprintFromImport, newFloorPlan, underlayPathData, sectionRects, gondolaBox, planBounds, secKey, sectionOwners, sectionsFromSpans,
+  linkReport, sizeOptions, syncPlacementsFromLibrary, replacePlacementPlanogram, readBlueprint, parseFixtureLabel, blueprintFromImport, newFloorPlan, underlayPathData, sectionRects, gondolaBox, planBounds, secKey, sectionOwners, sectionsFromSpans,
   createBlock, addSectionsToBlock, removeSectionsFromBlock, updateBlock, deleteBlock, addPlacement, removePlacement, updatePlacement, movePlacement,
-  blockStats, selectionTotals, totalsByName, addGondola, removeGondola, updateGondola, setSectionWidth, validateFloorPlan, scoreLayout, GROCERY_STARTER_RULES, GROCERY_STARTER_GROUPS,
+  gondolaRuns, isDoubleSided, runParentId, setGondolaSides, addEndCap, blockStats, selectionTotals, effectiveRules, starterDoc, normalizeDoc, neighboursOfBlock, wantedNeighbours, totalsByName, addGondola, removeGondola, updateGondola, setSectionWidth, moveGondola, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, validateFloorPlan, scoreLayout, GROCERY_STARTER_RULES, GROCERY_STARTER_GROUPS,
 } from "./lib/floorplan/index.js";
-import { loadFloorPlanList, loadFloorPlan, saveFloorPlan, setFloorPlanStatus, deleteFloorPlan, loadBlueprintList, loadBlueprint, saveBlueprint } from "./lib/db.js";
+import AdjacencyRules from "./AdjacencyRules.jsx";
+import { loadAdjacency, loadFloorPlanList, loadFloorPlan, saveFloorPlan, setFloorPlanStatus, deleteFloorPlan, loadBlueprintList, loadBlueprint, saveBlueprint } from "./lib/db.js";
 
 const inputCls = "w-full border border-slate-300 rounded px-2 py-1.5 text-sm bg-white focus:outline-none focus:ring-1 focus:ring-amber-400";
 const labelCls = "block text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-1";
@@ -28,21 +29,23 @@ const fmtFt = (inches) => `${Math.round((inches / 12) * 10) / 10} ft`;
 const todayISO = () => new Date().toISOString().slice(0, 10);
 const ERRORS = {
   name_required: "Give the block a name.", no_sections: "Pick some sections first.", sections_taken: "Some of those sections already belong to another block.", bad_level: "Choose category or department.",
+  gondola_locked: "That gondola is locked. Unlock it first to move, turn or resize it.", sections_in_use: "A category block still covers those sections. Take them off the block first.", keep_one_section: "A gondola keeps at least one section.", unknown_gondola: "That gondola no longer exists.",
   width_required: "Enter a width greater than zero.", length_required: "Enter a length greater than zero.", unknown_block: "That block no longer exists.",
 };
 
 // ------------------------------------------------------------------------------------------------------------------------------
 // The drawing: pan (drag), zoom (wheel), click sections. Plan coordinates are inches with y up; the screen flips y.
-function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null, selectedBlockIds = [], tool = "select", readOnly = false, onSection, onSectionDouble, onBackground, onPoint, height = 560, fitKey }) {
+function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null, selectedBlockIds = [], tool = "select", readOnly = false, onSection, onSectionDouble, onBackground, onPoint, onMoveGondola, onMoveBlocked, height = 560, fitKey }) {
   const wrapRef = useRef(null);
   const [size, setSize] = useState({ w: 800, h: height });
   const [view, setView] = useState({ cx: 0, cy: 0, scale: 0.2 });
   const drag = useRef(null);
+  const [movePrev, setMovePrev] = useState(null); // { id, dx, dy } while a gondola is being dragged
   const paths = useMemo(() => underlayPathData(underlay), [underlay]);
   const owners = useMemo(() => sectionOwners(plan), [plan.blocks]);
   const blockMap = useMemo(() => new Map((plan.blocks || []).map((b) => [b.id, b])), [plan.blocks]);
   const selectedSet = useMemo(() => new Set(selectedBlockIds), [selectedBlockIds]);
-  const rects = useMemo(() => (plan.gondolas || []).map((g) => ({ g, rects: sectionRects(g) })), [plan.gondolas]);
+  const rects = useMemo(() => gondolaRuns(plan).map((g) => ({ g, rects: sectionRects(g) })), [plan.gondolas]);
 
   useEffect(() => {
     const el = wrapRef.current; if (!el) return undefined;
@@ -88,6 +91,16 @@ function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null,
   const wasDrag = useRef(false);
   const down = (e) => {
     if (e.button !== 0 && e.button !== 1) return;
+    if (tool === "move" && !readOnly && e.button === 0 && e.target?.dataset?.gid) {
+      const gid = runParentId(e.target.dataset.gid); const g = (plan.gondolas || []).find((x) => x.id === gid);
+      if (g?.locked) { onMoveBlocked?.(g); return; }
+      const start = toWorld(e.clientX, e.clientY); let last = { dx: 0, dy: 0 };
+      wasDrag.current = false;
+      const mvG = (ev) => { const w = toWorld(ev.clientX, ev.clientY); last = { dx: snapIn(w.x - start.x), dy: snapIn(w.y - start.y) }; if (last.dx || last.dy) wasDrag.current = true; setMovePrev({ id: gid, ...last }); };
+      const upG = () => { window.removeEventListener("pointermove", mvG); window.removeEventListener("pointerup", upG); setMovePrev(null); if (last.dx || last.dy) onMoveGondola?.(gid, last.dx, last.dy); };
+      window.addEventListener("pointermove", mvG); window.addEventListener("pointerup", upG);
+      return;
+    }
     const d = { x: e.clientX, y: e.clientY, cx: view.cx, cy: view.cy, moved: false };
     drag.current = d; wasDrag.current = false;
     const mv = (ev) => {
@@ -128,21 +141,22 @@ function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null,
           {rects.map(({ g, rects: rs }) => {
             const cold = g.kind === "cooler" || g.kind === "freezer";
             return (
-              <g key={g.id}>
+              <g key={g.id} transform={movePrev && movePrev.id === runParentId(g.id) ? `translate(${movePrev.dx} ${-movePrev.dy})` : undefined}>
                 {rs.map((r) => {
                   const key = secKey(g.id, r.idx), ownerId = owners.get(key), owner = ownerId ? blockMap.get(ownerId) : null;
                   const isPicked = picked.has(key), isActive = ownerId && ownerId === activeBlockId, isSel = ownerId && selectedSet.has(ownerId);
                   return (
-                    <rect key={key} data-sec={key} x={r.x} y={-(r.y + r.h)} width={r.w} height={r.h}
+                    <rect key={key} data-sec={key} data-gid={g.id} x={r.x} y={-(r.y + r.h)} width={r.w} height={r.h}
                       fill={isPicked ? "#fde68a" : owner ? owner.color || "#64748b" : cold ? "#e0f2fe" : "#f1f5f9"} fillOpacity={isPicked ? 0.95 : owner ? 0.62 : 1}
                       stroke={isPicked ? "#d97706" : isActive ? "#0f172a" : isSel ? "#1d4ed8" : cold ? "#0284c7" : "#64748b"} strokeWidth={isPicked || isActive ? 2.5 : isSel ? 2 : 1} strokeDasharray={isSel && !isActive ? "5 3" : undefined} vectorEffect="non-scaling-stroke"
-                      style={{ cursor: "pointer" }}
-                      onClick={(e) => { e.stopPropagation(); if (!wasDrag.current) onSection?.(g.id, r.idx, e); }}
+                      style={{ cursor: tool === "move" ? (g.locked ? "not-allowed" : "move") : "pointer" }}
+                      onClick={(e) => { e.stopPropagation(); if (tool !== "move" && !wasDrag.current) onSection?.(g.id, r.idx, e); }}
                       onDoubleClick={(e) => { e.stopPropagation(); onSectionDouble?.(g.id, r.idx, e); }}>
-                      <title>{`${g.label || KIND_LABEL[g.kind] || "Gondola"} · section ${r.idx + 1} · ${feetLabel(g.sections[r.idx].widthIn)}${owner ? " · " + owner.name : ""}`}</title>
+                      <title>{`${g.label || KIND_LABEL[g.kind] || "Gondola"}${g.side ? " · side " + g.side : ""} · section ${r.idx + 1} · ${feetLabel(g.sections[r.idx].widthIn)}${owner ? " · " + owner.name : ""}`}</title>
                     </rect>
                   );
                 })}
+                {g.locked && rs[0] && view.scale * 24 > 8 && <text x={rs[0].x + 3 * px} y={-(rs[0].y + rs[0].h) + 11 * px} fontSize={10 * px} style={{ pointerEvents: "none" }}>🔒</text>}
                 {showSecLabels && rs.map((r) => (
                   <text key={"t" + r.idx} x={r.x + r.w / 2} y={-(r.y + r.h / 2)} fontSize={9 * px} textAnchor="middle" dominantBaseline="central" fill="#334155" style={{ pointerEvents: "none" }}>{feetLabel(g.sections[r.idx].widthIn)}</text>
                 ))}
@@ -181,7 +195,7 @@ function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null,
         <button className={btnCls + " !px-2"} onClick={fit} title="Fit to window"><Maximize2 size={14} /></button>
       </div>
       <div className="absolute bottom-2 left-2 text-[10px] text-slate-500 bg-white/80 rounded px-1.5 py-0.5 no-print">
-        {tool === "entrance" ? "Click where shoppers enter" : tool === "flow" ? "Click along the shopper's route" : readOnly ? "Drag to pan, scroll to zoom" : "Click sections to pick them · double-click picks a whole unused gondola · drag to pan · scroll to zoom"}
+        {tool === "entrance" ? "Click where shoppers enter" : tool === "flow" ? "Click along the shopper's route" : readOnly ? "Drag to pan, scroll to zoom" : tool === "move" ? "Drag a gondola to move it (snaps to 6 in) · locked gondolas stay put" : "Click sections to pick them · double-click picks a whole unused gondola · drag to pan · scroll to zoom"}
       </div>
     </div>
   );
@@ -403,7 +417,7 @@ function NewPlanFlow({ stores, blueprints, onCreate, onCancel }) {
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------
-function PlanList({ rows, stores, user, onOpen, onNew, onDelete, loading, error, onReload }) {
+function PlanList({ rows, stores, user, onOpen, onNew, onDelete, loading, error, onReload, onRules }) {
   const storeName = (id) => (id ? (stores.find((s) => s.id === id)?.name || id) : "Template");
   const resolved = useMemo(() => resolveStatuses(rows, todayISO()), [rows]);
   const [filter, setFilter] = useState("");
@@ -414,6 +428,7 @@ function PlanList({ rows, stores, user, onOpen, onNew, onDelete, loading, error,
         <h2 className="text-lg font-bold text-slate-800">Floor Planning</h2>
         <input className={inputCls + " !w-56"} placeholder="Search plans or stores" value={filter} onChange={(e) => setFilter(e.target.value)} />
         <button className={btnCls} onClick={onReload}><RefreshCw size={12} /> Refresh</button>
+        <button className={btnCls} onClick={onRules}>Adjacency rules</button>
         {can(user.role, "floorplan.edit") && <button className={btnPrimary + " ml-auto"} onClick={onNew}><Plus size={12} /> New floor plan</button>}
       </div>
       {error && <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">Couldn't load floor plans: {error}. If this is the first time, run the latest <code>supabase/schema.sql</code> in the Supabase SQL editor.</div>}
@@ -440,7 +455,7 @@ function PlanList({ rows, stores, user, onOpen, onNew, onDelete, loading, error,
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------
-function Editor({ initial, isNew, underlay, user, stores, planograms, onBack, onSaved }) {
+function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, onBack, onSaved }) {
   const [plan, setPlanRaw] = useState(initial);
   const [past, setPast] = useState([]);
   const [future, setFuture] = useState([]);
@@ -479,6 +494,8 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, onBack, on
   const totals = useMemo(() => totalsByName(plan), [plan]);
   const sel = useMemo(() => selectionTotals(plan, selected), [plan, selected]);
   const issues = useMemo(() => validateFloorPlan(plan).filter((i) => i.type !== "unassigned_sections"), [plan]);
+  const link = useMemo(() => linkReport(plan, planograms, { today: todayISO() }), [plan, planograms]);
+  const flaggedBlocks = useMemo(() => new Set([...link.issues.filter((i) => i.type !== "to_be_drafted").map((i) => i.blockId), ...link.resize.map((r) => r.blockId)]), [link]);
   const active = activeId ? blockById(plan, activeId) : null;
   const pickedRefs = useMemo(() => [...picked].map((k) => { const i = k.lastIndexOf(":"); return { gondolaId: k.slice(0, i), idx: Number(k.slice(i + 1)) }; }), [picked]);
   const pickedIn = pickedRefs.reduce((n, r) => n + (gondolaById(plan, r.gondolaId)?.sections[r.idx]?.widthIn || 0), 0);
@@ -537,7 +554,10 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, onBack, on
   const back = () => { if (dirty && !window.confirm("You have unsaved changes. Leave without saving?")) return; onBack(); };
 
   // adjacency check against the grocery starter suggestions
-  const adjacency = useMemo(() => (showAdj ? scoreLayout(plan, GROCERY_STARTER_RULES, { groups: GROCERY_STARTER_GROUPS }) : null), [showAdj, plan]);
+  const store = useMemo(() => stores.find((s) => s.id === plan.storeId) || null, [stores, plan.storeId]);
+  const adjDocUse = adjDoc || starterDoc();
+  const adjRules = useMemo(() => effectiveRules(adjDocUse.rules, { banner: store?.retailer, format: store?.format, storeId: plan.storeId }), [adjDocUse, store, plan.storeId]);
+  const adjacency = useMemo(() => (showAdj ? scoreLayout(plan, adjRules, { groups: adjDocUse.groups }) : null), [showAdj, plan, adjRules, adjDocUse]);
 
   return (
     <div className="space-y-3">
@@ -568,13 +588,14 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, onBack, on
               <>
                 <button className={`${btnCls} ${tool === "entrance" ? "!bg-green-50 !border-green-400" : ""}`} onClick={() => setTool(tool === "entrance" ? "select" : "entrance")}><Crosshair size={12} /> {plan.entrance ? "Move entrance" : "Mark entrance"}</button>
                 <button className={`${btnCls} ${tool === "flow" ? "!bg-blue-50 !border-blue-400" : ""}`} onClick={() => setTool(tool === "flow" ? "select" : "flow")}><TrendingUp size={12} /> {tool === "flow" ? "Done drawing route" : "Draw shopper route"}</button>
+                <button className={`${btnCls} ${tool === "move" ? "!bg-amber-50 !border-amber-400" : ""}`} onClick={() => setTool(tool === "move" ? "select" : "move")}><Move size={12} /> {tool === "move" ? "Done moving" : "Move gondolas"}</button>
                 {(plan.flowPath || []).length > 0 && <button className={btnCls} onClick={() => setPlan({ ...plan, flowPath: plan.flowPath.slice(0, -1) })}>Remove last point</button>}
                 {(plan.flowPath || []).length > 0 && <button className={btnCls} onClick={() => setPlan({ ...plan, flowPath: [] })}>Clear route</button>}
               </>
             )}
             <span className="ml-auto text-xs text-slate-500">{(plan.gondolas || []).length} gondolas · {fmtFt(totals.totalIn)} of shelf · {fmtFt(totals.unassignedIn)} not yet in a block</span>
           </div>
-          <FloorCanvas plan={plan} underlay={underlay} picked={picked} activeBlockId={activeId} selectedBlockIds={selected} tool={tool} readOnly={!canEdit} onSection={onSection} onSectionDouble={onSectionDouble} onBackground={onBackground} onPoint={onPoint} fitKey={plan.id} height={620} />
+          <FloorCanvas onMoveGondola={(id, dx, dy) => apply(moveGondola(plan, id, dx, dy))} onMoveBlocked={() => setMsg({ kind: "err", text: ERRORS.gondola_locked })} plan={plan} underlay={underlay} picked={picked} activeBlockId={activeId} selectedBlockIds={selected} tool={tool} readOnly={!canEdit} onSection={onSection} onSectionDouble={onSectionDouble} onBackground={onBackground} onPoint={onPoint} fitKey={plan.id} height={620} />
           {(plan.gondolas || []).length === 0 && <div className="text-xs text-slate-500">This plan has no gondolas yet. Add them in the panel on the right under Gondolas.</div>}
         </div>
 
@@ -612,6 +633,7 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, onBack, on
                     <span className="w-3 h-3 rounded-sm shrink-0" style={{ background: b.color }} />
                     <span className="font-semibold text-slate-800 truncate flex-1">{b.name}</span>
                     {s.overflowIn > 0.01 && <span className="text-red-600" title="Planograms are wider than the block">over {fmtFt(s.overflowIn)}</span>}
+                    {flaggedBlocks.has(b.id) && <span className="text-amber-600" title="Something about its planograms needs a look"><AlertTriangle size={12} /></span>}
                     {s.wraps && <span className="text-slate-400" title="A planogram runs onto the next gondola">wraps</span>}
                     <span className="text-slate-500 w-14 text-right">{fmtFt(s.lengthIn || 0)}</span>
                   </div>
@@ -626,7 +648,7 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, onBack, on
             )}
           </div>
 
-          {active && <BlockDetail plan={plan} block={active} stat={statById[active.id]} planograms={planograms} canEdit={canEdit} apply={apply} onDeleted={() => { setActiveId(null); setSelected((s) => s.filter((x) => x !== active.id)); }} />}
+          {active && <BlockDetail adjRules={adjRules} adjGroups={adjDocUse.groups} plan={plan} block={active} stat={statById[active.id]} planograms={planograms} link={link} canEdit={canEdit} apply={apply} onDeleted={() => { setActiveId(null); setSelected((s) => s.filter((x) => x !== active.id)); }} />}
 
           <div className="bg-white border border-slate-200 rounded-lg p-3">
             <h4 className="font-bold text-slate-800 text-sm mb-2">Space by category</h4>
@@ -635,6 +657,8 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, onBack, on
               <tr className="border-t border-slate-200"><td className="py-0.5 text-slate-500">Not in a block</td><td /><td className="text-right text-slate-500">{fmtFt(totals.unassignedIn)}</td></tr>
             </tbody></table>
           </div>
+
+          <PlanogramLinkPanel plan={plan} link={link} canEdit={canEdit} apply={apply} onPick={(id) => setActiveId(id)} />
 
           {issues.length > 0 && (
             <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900 space-y-1">
@@ -645,13 +669,13 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, onBack, on
 
           <div className="bg-white border border-slate-200 rounded-lg p-3">
             <label className="flex items-center gap-2 text-sm font-bold text-slate-800"><input type="checkbox" checked={showAdj} onChange={(e) => setShowAdj(e.target.checked)} /> Check neighbours</label>
-            <p className="text-[11px] text-slate-500 mt-1">Scores the layout against the grocery starter suggestions (what sits next to what). Guidelines only; nothing is blocked. You'll be able to edit the rules in the next release.</p>
+            <p className="text-[11px] text-slate-500 mt-1">Scores the layout against your adjacency rules for this store (what sits next to what){adjDoc ? "" : ", using the grocery starter suggestions until rules are saved"}. Guidelines only; nothing is blocked.</p>
             {adjacency && (
               <div className="mt-2 text-xs">
                 <div>Score: <b>{adjacency.normalized ?? "n/a"}</b>{adjacency.normalized !== null && " / 100"} · {adjacency.good} good · {adjacency.against} against</div>
                 {adjacency.pairs.filter((p) => p.against).slice(0, 6).map((p, i) => <div key={i} className="text-red-700">{p.a} next to {p.b} ({p.scope.replace("_", " ")})</div>)}
                 {adjacency.pairs.filter((p) => p.good).slice(0, 4).map((p, i) => <div key={i} className="text-green-700">{p.a} with {p.b}</div>)}
-                {!adjacency.pairs.length && <div className="text-slate-500 mt-1">No block names match the starter categories yet.</div>}
+                {!adjacency.pairs.length && <div className="text-slate-500 mt-1">No block names match a rule yet.</div>}
               </div>
             )}
           </div>
@@ -676,11 +700,79 @@ function describeIssue(i, plan) {
   }
 }
 
-function BlockDetail({ plan, block, stat, planograms, canEdit, apply, onDeleted }) {
+const LINK_TEXT = {
+  planogram_resized: (i) => `The planogram is now ${fmtFt(i.libraryIn)} in your library; it was placed at ${fmtFt(i.placedIn)}.`,
+  planogram_missing: () => "This planogram is no longer in your library.",
+  planogram_retired: () => "This planogram is Historical.",
+  planogram_not_ready: (i) => `It is ${i.planogramStatus === "wip" ? "still in progress" : `only ${i.planogramStatus}`}${i.planogramDate ? ` (event ${i.planogramDate})` : ""} and won't be live by the floor plan's ${i.planDate}.`,
+  door_count_mismatch: (i) => `The planogram has ${i.planogramDoors} doors but sits on ${i.blockDoors}.`,
+  not_linked: () => "Not linked to a planogram.",
+};
+const describeLinkIssue = (i) => (LINK_TEXT[i.type] ? LINK_TEXT[i.type](i) : i.type);
+const STATUS_CLS = { live: "bg-emerald-50 text-emerald-700 border-emerald-300", pending: "bg-slate-100 text-slate-600 border-slate-300", approved: "bg-blue-50 text-blue-700 border-blue-300", wip: "bg-violet-50 text-violet-700 border-violet-300", historical: "bg-slate-100 text-slate-400 border-slate-200" };
+function PlanogramBadge({ l }) {
+  if (!l || !l.library) return null;
+  return <span className={`ml-1.5 text-[10px] px-1 py-px rounded border ${STATUS_CLS[l.library.status] || ""}`} title={l.library.eventDate ? `Event ${l.library.eventDate}` : "No event date"}>{l.library.status}{l.library.eventDate ? ` · ${l.library.eventDate}` : ""}</span>;
+}
+
+// Floor plan against the planogram library: which planograms are linked, what changed, and what needs resizing (the list that feeds reset drafting).
+function PlanogramLinkPanel({ plan, link, canEdit, apply, onPick }) {
+  const [open, setOpen] = useState(true);
+  if (!link.total) return null;
+  const resized = link.counts.planogram_resized || 0;
+  const flags = link.issues.filter((i) => i.type !== "to_be_drafted");
+  const csv = () => {
+    const rows = [["Block", "Planogram", "Now (ft)", "Needs (ft)", "Reason", "Size exists", "Nearest library size"]].concat(link.resize.map((r) => [r.blockName, r.planogramName, (r.fromIn / 12).toFixed(2), (r.toIn / 12).toFixed(2), r.reason === "block_longer" ? "block longer" : "block shorter", r.toBeDrafted ? "no, to be drafted" : "yes", r.options[0] ? `${r.options[0].name} (${(r.options[0].widthIn / 12).toFixed(2)} ft)` : ""]));
+    const text = rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\n");
+    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type: "text/csv" })); a.download = `${(plan.name || "floor-plan").replace(/\W+/g, "-")}-planograms-to-resize.csv`; a.click();
+  };
+  return (
+    <div className="bg-white border border-slate-200 rounded-lg p-3 no-print">
+      <button className="w-full flex items-center justify-between font-bold text-slate-800 text-sm" onClick={() => setOpen(!open)}>
+        <span>Planograms <span className="font-normal text-slate-500">· {link.linked} of {link.total} linked{flags.length ? ` · ${flags.length} to look at` : ""}{link.resize.length ? ` · ${link.resize.length} to resize` : ""}</span></span>
+        {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+      </button>
+      {open && (
+        <div className="mt-2 space-y-2 text-xs">
+          {canEdit && resized > 0 && <button className={btnCls} onClick={() => apply({ ok: true, plan: syncPlacementsFromLibrary(plan, link.library).plan })}><RefreshCw size={12} /> Update {resized} from the library</button>}
+          {flags.length === 0 && link.resize.length === 0 && <div className="text-slate-500">Every planogram on this plan is linked, the right size and ready.</div>}
+          {flags.slice(0, 12).map((i, k) => (
+            <div key={k} className="text-amber-900 bg-amber-50 border border-amber-200 rounded px-1.5 py-1">
+              <button className="font-semibold underline" onClick={() => onPick(i.blockId)}>{(plan.blocks.find((b) => b.id === i.blockId) || {}).name || "Block"}</button>{i.name ? ` · ${i.name}` : ""}: {describeLinkIssue(i)}
+            </div>
+          ))}
+          {flags.length > 12 && <div className="text-slate-400">and {flags.length - 12} more</div>}
+          {link.resize.length > 0 && (
+            <div>
+              <div className="font-semibold text-slate-700 mb-1">Planograms that need resizing</div>
+              <table className="w-full"><tbody>
+                {link.resize.map((r) => (
+                  <tr key={r.placementId} className="border-t border-slate-100 align-top">
+                    <td className="py-0.5 pr-2"><button className="underline" onClick={() => onPick(r.blockId)}>{r.blockName}</button></td>
+                    <td className="pr-2 text-slate-500">{fmtFt(r.fromIn)} → {fmtFt(r.toIn)}</td>
+                    <td className={r.toBeDrafted ? "text-amber-700" : "text-emerald-700"}>{r.toBeDrafted ? "to be drafted" : "size exists"}</td>
+                  </tr>
+                ))}
+              </tbody></table>
+              <button className={btnCls + " mt-1"} onClick={csv}><Download size={12} /> Download the list</button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function BlockDetail({ adjRules = [], adjGroups = {}, plan, block, stat, planograms, link, canEdit, apply, onDeleted }) {
   const [search, setSearch] = useState("");
   const [manual, setManual] = useState({ name: "", ft: "" });
   const pls = (plan.placements || []).filter((p) => p.blockId === block.id);
-  const lib = useMemo(() => (planograms || []).map((p) => ({ id: p.id, name: p.name, category: p.category || "", status: p.status, widthIn: (p.sections || []).reduce((n, s) => n + (s.width || 0), 0) })).filter((p) => p.widthIn > 0), [planograms]);
+  const lib = useMemo(() => link?.library || [], [link]);
+  const linkByPl = useMemo(() => Object.fromEntries((link?.links || []).map((l) => [l.placementId, l])), [link]);
+  const doorIssues = (link?.doors || []).filter((d) => d.blockId === block.id);
+  const resize = (link?.resize || []).find((r) => r.blockId === block.id);
+  const neighbours = useMemo(() => neighboursOfBlock(plan, block.id, adjRules, adjGroups), [plan, block.id, adjRules, adjGroups]);
+  const wanted = useMemo(() => { const have = new Set(neighbours.map((n) => n.name.toLowerCase())); return wantedNeighbours(adjRules, adjGroups, block.name).filter((w) => !have.has(w.category.toLowerCase())); }, [neighbours, adjRules, adjGroups, block.name]);
   const q = (search || block.name).toLowerCase();
   const matches = lib.filter((p) => `${p.name} ${p.category}`.toLowerCase().includes(q)).slice(0, 12);
   return (
@@ -695,23 +787,46 @@ function BlockDetail({ plan, block, stat, planograms, canEdit, apply, onDeleted 
         <div><label className={labelCls}>Colour</label><input type="color" className="w-full h-8 border border-slate-300 rounded" value={block.color || "#64748b"} disabled={!canEdit} onChange={(e) => apply(updateBlock(plan, block.id, { color: e.target.value }))} /></div>
       </div>
       <div className="text-xs text-slate-600">{stat ? `${fmtFt(stat.lengthIn)} (${stat.sectionCount} sections) · planograms ${fmtFt(stat.planogramIn)} · ` : ""}{stat?.overflowIn > 0.01 ? <span className="text-red-600">over by {fmtFt(stat.overflowIn)}</span> : <span>{fmtFt(stat?.leftoverIn || 0)} left</span>}</div>
+      {(neighbours.length > 0 || wanted.length > 0) && (
+        <div className="text-[11px] space-y-0.5">
+          <label className={labelCls}>Next to this block</label>
+          {neighbours.map((n) => (
+            <div key={n.blockId + n.scope} className={n.verdict === "against" ? "text-red-700" : n.verdict === "good" ? "text-green-700" : "text-slate-500"}>
+              {n.verdict === "against" ? "✕" : n.verdict === "good" ? "✓" : "•"} {n.name} <span className="text-slate-400">({n.scope.replace("_", " ")})</span>{n.verdict === "no_rule" && " · no rule"}{n.note && ` · ${n.note}`}
+            </div>))}
+          {wanted.length > 0 && <div className="text-slate-500">Would like nearby: {wanted.map((w) => w.category).join(", ")}</div>}
+        </div>
+      )}
       <div>
         <label className={labelCls}>Planograms on this block, left to right</label>
         {pls.map((p, i) => (
           <div key={p.id} className="flex items-center gap-1.5 text-xs py-0.5">
-            <span className="flex-1 truncate">{p.name || "Planogram"}{p.exists === false && <span className="ml-1 text-amber-700">to be drafted</span>}</span>
+            <span className="flex-1 truncate">{p.name || "Planogram"}{p.exists === false && <span className="ml-1 text-amber-700">to be drafted</span>}<PlanogramBadge l={linkByPl[p.id]} /></span>
             <input type="number" step="0.5" className={inputCls + " !w-16 !py-0.5 !text-xs"} value={Math.round((p.widthIn / 12) * 100) / 100} disabled={!canEdit} onChange={(e) => apply(updatePlacement(plan, p.id, { widthIn: Number(e.target.value) * 12 }))} /> <span className="text-slate-400">ft</span>
             {canEdit && <><button disabled={i === 0} className="text-slate-400 hover:text-slate-700 disabled:opacity-30" onClick={() => apply(movePlacement(plan, p.id, -1))}><ChevronUp size={13} /></button><button disabled={i === pls.length - 1} className="text-slate-400 hover:text-slate-700 disabled:opacity-30" onClick={() => apply(movePlacement(plan, p.id, 1))}><ChevronDown size={13} /></button><button className="text-slate-400 hover:text-red-600" onClick={() => apply(removePlacement(plan, p.id))}><X size={13} /></button></>}
           </div>
         ))}
         {!pls.length && <div className="text-xs text-slate-400">None yet.</div>}
+        {pls.map((p) => { const l = linkByPl[p.id]; return l && l.issues.filter((i) => i.type !== "to_be_drafted").length ? (
+          <div key={p.id} className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-1 mt-1">
+            <b>{p.name || "Planogram"}</b>: {l.issues.filter((i) => i.type !== "to_be_drafted").map((i) => describeLinkIssue(i)).join(" ")}
+            {canEdit && l.issues.some((i) => i.type === "planogram_resized") && <button className="ml-2 underline" onClick={() => apply({ ok: true, plan: syncPlacementsFromLibrary(plan, link.library, p.id).plan })}>Update from library</button>}
+          </div>) : null; })}
+        {doorIssues.map((d, i) => <div key={i} className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-1 mt-1">{describeLinkIssue(d)}</div>)}
+        {resize && (
+          <div className="text-[11px] text-slate-700 bg-slate-50 border border-slate-200 rounded px-1.5 py-1 mt-1">
+            {resize.reason === "block_longer" ? `The block is ${fmtFt(stat?.lengthIn || 0)}, longer than its planogram.` : `The planograms are ${fmtFt(stat?.overflowIn || 0)} wider than the block.`} The planogram needs to go from {fmtFt(resize.fromIn)} to {fmtFt(resize.toIn)}.{" "}
+            {resize.toBeDrafted ? <span className="text-amber-700">No planogram of that size exists yet; this will be a request to draft one.</span> : <span>A planogram of that size exists.</span>}
+            {canEdit && resize.options.slice(0, 3).map((o) => <button key={o.id} className="ml-2 underline" onClick={() => apply(replacePlacementPlanogram(plan, resize.placementId, o))}>Use {o.name} ({fmtFt(o.widthIn)})</button>)}
+          </div>
+        )}
       </div>
       {canEdit && (
         <div className="border-t border-slate-100 pt-2 space-y-1.5">
           <label className={labelCls}>Add a planogram from your library</label>
           <input className={inputCls} placeholder={`Search (showing matches for "${block.name}")`} value={search} onChange={(e) => setSearch(e.target.value)} />
           <div className="max-h-32 overflow-auto">
-            {matches.map((p) => <button key={p.id} className="w-full text-left text-xs px-1.5 py-1 hover:bg-slate-50 rounded flex justify-between gap-2" onClick={() => apply(addPlacement(plan, { blockId: block.id, planogramId: p.id, name: p.name, widthIn: p.widthIn }))}><span className="truncate">{p.name}</span><span className="text-slate-500 shrink-0">{fmtFt(p.widthIn)}</span></button>)}
+            {matches.map((p) => <button key={p.id} className="w-full text-left text-xs px-1.5 py-1 hover:bg-slate-50 rounded flex justify-between gap-2" onClick={() => apply(addPlacement(plan, { blockId: block.id, planogramId: p.id, name: p.name, widthIn: p.widthIn, sectionWidthsIn: p.sectionWidthsIn }))}><span className="truncate">{p.name} <span className="text-slate-400">{p.status}</span></span><span className="text-slate-500 shrink-0">{fmtFt(p.widthIn)}{p.doors > 1 && block && ` · ${p.doors} sections`}</span></button>)}
             {!matches.length && <div className="text-xs text-slate-400 px-1.5">{lib.length ? "No planogram matches." : "No planograms are available to you yet."}</div>}
           </div>
           <label className={labelCls}>Or add a size to be drafted</label>
@@ -728,7 +843,7 @@ function BlockDetail({ plan, block, stat, planograms, canEdit, apply, onDeleted 
 
 function GondolaPanel({ plan, apply }) {
   const [open, setOpen] = useState((plan.gondolas || []).length === 0);
-  const [f, setF] = useState({ label: "", kind: "gondola", ft: "", sectionFt: "4", x: "", y: "", angle: "0" });
+  const [f, setF] = useState({ label: "", kind: "gondola", ft: "", sectionFt: "4", x: "", y: "", angle: "0", double: false });
   const [expanded, setExpanded] = useState(null);
   const freeSpot = () => { const b = planBounds(plan, 0); return (plan.gondolas || []).length ? { x: Math.round(b.x0), y: Math.round(b.y1 + 60) } : { x: 0, y: 0 }; };
   return (
@@ -739,17 +854,35 @@ function GondolaPanel({ plan, apply }) {
           <div className="max-h-48 overflow-auto">
             {(plan.gondolas || []).map((g) => (
               <div key={g.id} className="text-xs border-t border-slate-100 py-1">
-                <div className="flex items-center gap-2"><button className="flex-1 text-left truncate" onClick={() => setExpanded(expanded === g.id ? null : g.id)}>{g.label || KIND_LABEL[g.kind] || "Gondola"} <span className="text-slate-400">{KIND_LABEL[g.kind]} · {g.sections.length} sections</span></button><span className="text-slate-500">{fmtFt(gondolaLengthIn(g))}</span><button className="text-slate-400 hover:text-red-600" onClick={() => window.confirm("Remove this gondola and any blocks on it?") && apply(removeGondola(plan, g.id))}><Trash2 size={12} /></button></div>
+                <div className="flex items-center gap-2"><button className="flex-1 text-left truncate" onClick={() => setExpanded(expanded === g.id ? null : g.id)}>{g.label || KIND_LABEL[g.kind] || "Gondola"} <span className="text-slate-400">{KIND_LABEL[g.kind]} · {isDoubleSided(g) ? `${g.sections.length} + ${g.sectionsB.length} sections, 2 sides` : `${g.sections.length} sections`}</span></button><span className="text-slate-500">{fmtFt(gondolaLengthIn(g))}</span><button className="text-slate-400 hover:text-red-600" onClick={() => window.confirm("Remove this gondola and any blocks on it?") && apply(removeGondola(plan, g.id))}><Trash2 size={12} /></button></div>
                 {expanded === g.id && (
                   <div className="mt-1 space-y-1.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button className={btnCls + " !py-0.5 " + (g.locked ? "!bg-amber-50 !border-amber-400" : "")} title={g.locked ? "Unlock so it can be moved, turned or resized" : "Lock so it can't be moved, turned or resized"} onClick={() => apply(setGondolaLocked(plan, g.id, !g.locked))}>{g.locked ? <Lock size={11} /> : <Unlock size={11} />} {g.locked ? "Locked" : "Lock"}</button>
+                      <button className={btnCls + " !py-0.5"} disabled={g.locked} title="Quarter turn, staying in place" onClick={() => apply(rotateGondola(plan, g.id))}><RotateCw size={11} /> Turn</button>
+                      <button className={btnCls + " !py-0.5 " + (isDoubleSided(g) ? "!bg-sky-50 !border-sky-300" : "")} disabled={g.locked} title="Shelving on both sides of the gondola. Each side has its own sections and category blocks." onClick={() => apply(setGondolaSides(plan, g.id, !isDoubleSided(g)))}>{isDoubleSided(g) ? "Two sides" : "One side"}</button>
+                      <button className={btnCls + " !py-0.5"} title="Add an end cap across the far end" onClick={() => apply(addEndCap(plan, g.id, { end: "far" }))}><Plus size={11} /> End cap</button>
+                      <button className={btnCls + " !py-0.5"} disabled={g.locked} title="Add a section at the far end of side A" onClick={() => apply(addSectionsToGondola(plan, g.id, { count: 1, widthIn: g.sections[g.sections.length - 1]?.widthIn || 48 }))}><Plus size={11} /> Section</button>
+                      <button className={btnCls + " !py-0.5"} disabled={g.locked || g.sections.length < 2} title="Remove the last section" onClick={() => apply(removeSectionsFromGondola(plan, g.id, 1))}><Trash2 size={11} /> Section</button>
+                      {g.locked && <span className="text-[10px] text-amber-700">Locked: position, direction and size are fixed.</span>}
+                    </div>
                     <div className="grid grid-cols-2 gap-1.5">
                       <input className={inputCls + " !py-0.5 !text-xs col-span-2"} value={g.label} placeholder="Name" onChange={(e) => apply(updateGondola(plan, g.id, { label: e.target.value }))} />
                       <select className={inputCls + " !py-0.5 !text-xs"} value={g.kind} onChange={(e) => apply(updateGondola(plan, g.id, { kind: e.target.value }))}>{GONDOLA_KINDS.map((k) => <option key={k.id} value={k.id}>{KIND_LABEL[k.id] || k.label}</option>)}</select>
-                      <select className={inputCls + " !py-0.5 !text-xs"} value={g.angle === 90 ? "90" : "0"} onChange={(e) => apply(updateGondola(plan, g.id, { angle: e.target.value }))}><option value="0">Runs left to right</option><option value="90">Runs up and down</option></select>
-                      <label className="text-[10px] text-slate-500">Left edge (ft)<input type="number" step="0.5" className={inputCls + " !py-0.5 !text-xs"} value={Math.round((g.x / 12) * 100) / 100} onChange={(e) => apply(updateGondola(plan, g.id, { x: Number(e.target.value) * 12 }))} /></label>
-                      <label className="text-[10px] text-slate-500">Bottom edge (ft)<input type="number" step="0.5" className={inputCls + " !py-0.5 !text-xs"} value={Math.round((g.y / 12) * 100) / 100} onChange={(e) => apply(updateGondola(plan, g.id, { y: Number(e.target.value) * 12 }))} /></label>
+                      <select className={inputCls + " !py-0.5 !text-xs"} value={g.angle === 90 ? "90" : "0"} disabled={g.locked} onChange={(e) => apply(updateGondola(plan, g.id, { angle: e.target.value }))}><option value="0">Runs left to right</option><option value="90">Runs up and down</option></select>
+                      <label className="text-[10px] text-slate-500">Left edge (ft)<input type="number" step="0.5" disabled={g.locked} className={inputCls + " !py-0.5 !text-xs"} value={Math.round((g.x / 12) * 100) / 100} onChange={(e) => apply(updateGondola(plan, g.id, { x: Number(e.target.value) * 12 }))} /></label>
+                      <label className="text-[10px] text-slate-500">Depth (in)<input type="number" step="1" disabled={g.locked} className={inputCls + " !py-0.5 !text-xs"} value={g.depthIn || 24} onChange={(e) => apply(updateGondola(plan, g.id, { depthIn: e.target.value }))} /></label>
+                      <label className="text-[10px] text-slate-500">Height (in)<input type="number" step="1" disabled={g.locked} className={inputCls + " !py-0.5 !text-xs"} value={g.heightIn || 66} onChange={(e) => apply(updateGondola(plan, g.id, { heightIn: e.target.value }))} /></label>
+                      <label className="text-[10px] text-slate-500">Bottom edge (ft)<input type="number" step="0.5" disabled={g.locked} className={inputCls + " !py-0.5 !text-xs"} value={Math.round((g.y / 12) * 100) / 100} onChange={(e) => apply(updateGondola(plan, g.id, { y: Number(e.target.value) * 12 }))} /></label>
                     </div>
-                    <div className="flex flex-wrap gap-1">{g.sections.map((s, i) => <label key={s.id} className="flex items-center gap-0.5 text-[10px] text-slate-500">{i + 1}<input type="number" className="w-12 border border-slate-300 rounded px-1 py-0.5 text-xs" value={Math.round(s.widthIn * 10) / 10} onChange={(e) => apply(setSectionWidth(plan, g.id, i, e.target.value))} /></label>)}<span className="text-[10px] text-slate-400 w-full">Section widths in inches. A cooler door is a section.</span></div>
+                    {[["", g.sections, g.id], ...(isDoubleSided(g) ? [["B", g.sectionsB, g.id + "~B"]] : [])].map(([tag, list, runId]) => (
+                      <div key={runId} className="space-y-1">
+                        {isDoubleSided(g) && <div className="flex items-center gap-1.5 text-[10px] font-semibold text-slate-500">Side {tag || "A"} <span className="font-normal text-slate-400">{tag ? "far edge" : "near edge"}</span>
+                          <button className="underline font-normal disabled:opacity-40" disabled={g.locked} onClick={() => apply(addSectionsToGondola(plan, runId, { count: 1, widthIn: list[list.length - 1]?.widthIn || 48 }))}>+ section</button>
+                          <button className="underline font-normal disabled:opacity-40" disabled={g.locked || list.length < 2} onClick={() => apply(removeSectionsFromGondola(plan, runId, 1))}>− section</button></div>}
+                        <div className="flex flex-wrap gap-1">{list.map((s, i) => <label key={s.id} className="flex items-center gap-0.5 text-[10px] text-slate-500">{i + 1}<input type="number" disabled={g.locked} className="w-12 border border-slate-300 rounded px-1 py-0.5 text-xs disabled:bg-slate-50" value={Math.round(s.widthIn * 10) / 10} onChange={(e) => apply(setSectionWidth(plan, runId, i, e.target.value))} /></label>)}</div>
+                      </div>))}
+                    <div className="text-[10px] text-slate-400">Section widths in inches. A cooler door is a section.</div>
                   </div>
                 )}
               </div>
@@ -761,7 +894,8 @@ function GondolaPanel({ plan, apply }) {
             <select className={inputCls} value={f.angle} onChange={(e) => setF({ ...f, angle: e.target.value })}><option value="0">Runs left to right</option><option value="90">Runs up and down</option></select>
             <input type="number" className={inputCls} placeholder="Length (ft)" value={f.ft} onChange={(e) => setF({ ...f, ft: e.target.value })} />
             <input type="number" className={inputCls} placeholder="Section (ft)" value={f.sectionFt} onChange={(e) => setF({ ...f, sectionFt: e.target.value })} />
-            <button className={btnCls + " col-span-2 justify-center"} disabled={!(Number(f.ft) > 0)} onClick={() => { const p = freeSpot(); if (apply(addGondola(plan, { label: f.label, kind: f.kind, lengthIn: Number(f.ft) * 12, sectionIn: Number(f.sectionFt) * 12 || 48, x: p.x, y: p.y, angle: Number(f.angle), depthIn: f.kind === "cooler" || f.kind === "freezer" ? 36 : 24 }))) setF({ ...f, label: "", ft: "" }); }}><Plus size={12} /> Add gondola</button>
+            <label className="col-span-2 flex items-center gap-2 text-xs text-slate-600"><input type="checkbox" checked={!!f.double} onChange={(e) => setF({ ...f, double: e.target.checked })} /> Shelving on both sides</label>
+            <button className={btnCls + " col-span-2 justify-center"} disabled={!(Number(f.ft) > 0)} onClick={() => { const p = freeSpot(); if (apply(addGondola(plan, { label: f.label, kind: f.kind, lengthIn: Number(f.ft) * 12, sectionIn: Number(f.sectionFt) * 12 || 48, x: p.x, y: p.y, doubleSided: !!f.double, angle: Number(f.angle), depthIn: f.kind === "cooler" || f.kind === "freezer" ? 36 : 24 }))) setF({ ...f, label: "", ft: "" }); }}><Plus size={12} /> Add gondola</button>
           </div>
         </div>
       )}
@@ -772,7 +906,8 @@ function GondolaPanel({ plan, apply }) {
 // ------------------------------------------------------------------------------------------------------------------------------
 export default function FloorPlanningModule({ role, userId, stores = [], planograms = [] }) {
   const user = useMemo(() => ({ role, id: userId }), [role, userId]);
-  const [view, setView] = useState("list"); // list | new | editor
+  const [view, setView] = useState("list"); // list | new | editor | rules
+  const [adjDoc, setAdjDoc] = useState(null); // saved adjacency rules (null: none saved yet, starter suggestions apply)
   const [rows, setRows] = useState([]);
   const [blueprints, setBlueprints] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -786,6 +921,7 @@ export default function FloorPlanningModule({ role, userId, stores = [], planogr
     setRows(a.rows); setBlueprints(b.rows); setError(a.ok ? "" : a.error || "unknown error"); setLoading(false);
   }, []);
   useEffect(() => { reload(); }, [reload]);
+  useEffect(() => { loadAdjacency().then(setAdjDoc).catch(() => {}); }, []);
 
   const open = async (id) => {
     setOpenErr("");
@@ -810,9 +946,10 @@ export default function FloorPlanningModule({ role, userId, stores = [], planogr
   return (
     <div>
       {openErr && <div className="mb-3 text-xs text-red-700 bg-red-50 border border-red-200 rounded p-2">{openErr}</div>}
-      {view === "list" && <PlanList rows={rows} stores={stores} user={user} loading={loading} error={error} onReload={reload} onOpen={open} onNew={() => setView("new")} onDelete={del} />}
+      {view === "list" && <PlanList rows={rows} stores={stores} user={user} loading={loading} error={error} onReload={reload} onOpen={open} onNew={() => setView("new")} onDelete={del} onRules={() => setView("rules")} />}
+      {view === "rules" && <AdjacencyRules role={role} userId={userId} stores={stores} onBack={() => setView("list")} onChanged={setAdjDoc} />}
       {view === "new" && <NewPlanFlow stores={stores} blueprints={blueprints} onCreate={create} onCancel={() => setView("list")} />}
-      {view === "editor" && opened && <Editor key={opened.plan.id} initial={opened.plan} isNew={opened.isNew} underlay={opened.underlay} user={user} stores={stores} planograms={planograms} onBack={() => { setView("list"); setOpened(null); reload(); }} onSaved={() => reload()} />}
+      {view === "editor" && opened && <Editor key={opened.plan.id} initial={opened.plan} isNew={opened.isNew} underlay={opened.underlay} user={user} stores={stores} planograms={planograms} adjDoc={adjDoc} onBack={() => { setView("list"); setOpened(null); reload(); }} onSaved={() => reload()} />}
     </div>
   );
 }

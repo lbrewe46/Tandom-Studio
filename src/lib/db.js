@@ -1,4 +1,5 @@
 import { supabase, supabaseConfigured } from "./supabaseClient.js";
+import { ADJ_KEY, normalizeDoc } from "./floorplan/rules.js";
 import { planToRow, planFromRow, planSummaryFromRow, planListColumns, blueprintToRow, blueprintFromRow } from "./floorplan/records.js";
 
 export { supabase, supabaseConfigured };
@@ -396,6 +397,15 @@ export async function loadFloorPlanList() {
     return { ok: true, rows: data.map(planSummaryFromRow) };
   } catch (e) { return { ok: false, rows: [], error: e?.message }; }
 }
+// Every saved plan that is not retired, with its blocks and placements: what the Planograms tab needs to list resize requests.
+export async function loadFloorPlansForRequests() {
+  if (!supabase) return { ok: false, rows: [] };
+  try {
+    const { data, error } = await supabase.from("floor_plans").select("*").neq("status", "historical").order("event_date", { ascending: true, nullsFirst: false }).limit(500);
+    if (error || !data) return { ok: false, rows: [], error: error?.message };
+    return { ok: true, rows: data.map(planFromRow) };
+  } catch (e) { return { ok: false, rows: [], error: e?.message }; }
+}
 export async function loadFloorPlan(id) {
   if (!supabase) throw new Error("Supabase isn't configured.");
   const { data, error } = await supabase.from("floor_plans").select("*").eq("id", id).maybeSingle();
@@ -451,6 +461,17 @@ export async function saveBlueprint(bp, { isNew = true } = {}) {
   return bp;
 }
 export async function loadFloorplanSettings() {
-  const v = await safeGet("settings:floorplan");
-  return v && typeof v === "object" ? v : {};
+  const v = await safeGet("settings:floorplan"); // safeGet hands back a string, so the JSON has to be read here
+  try { const o = typeof v === "string" ? JSON.parse(v) : v; return o && typeof o === "object" ? o : {}; } catch (e) { return {}; }
+}
+// The adjacency rules (groups, rules and their history) are one setting. null = nobody has saved them yet (the grocery suggestions apply).
+export async function loadAdjacency() {
+  const v = await safeGet(ADJ_KEY);
+  if (v == null) return null;
+  try { const o = typeof v === "string" ? JSON.parse(v) : v; return o && typeof o === "object" ? normalizeDoc(o) : null; } catch (e) { return null; }
+}
+export async function saveAdjacency(doc) {
+  const ok = await safeSet(ADJ_KEY, doc);
+  if (!ok) throw new Error("The rules weren't saved (does your role allow it?).");
+  return true;
 }

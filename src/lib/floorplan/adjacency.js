@@ -2,7 +2,7 @@
 // they never block a plan. Rules can name categories or category groups, and exist at several levels (retailer default,
 // banner, format, store); the most specific level wins.
 import { blockSections } from "./geometry.js";
-import { gondolaById, mergeFloorplanSettings } from "./model.js";
+import { gondolaById, gondolaRuns, mergeFloorplanSettings } from "./model.js";
 
 export const STRENGTHS = [
   { id: "strongly_prefer", label: "Strongly prefer next to", score: 2 },
@@ -15,6 +15,7 @@ export const SCOPES = [
   { id: "same_run", label: "Same run (next to each other on a gondola)", weight: 1 },
   { id: "facing", label: "Facing across an aisle", weight: 0.75 },
   { id: "same_department", label: "Same department", weight: 0.4 },
+  { id: "back_to_back", label: "Back to back (the other side of the same gondola)", weight: 0.75 },
   { id: "same_lineup", label: "Same cooler or freezer lineup", weight: 0.75 },
   { id: "same_door", label: "Same door", weight: 1 },
 ];
@@ -40,7 +41,7 @@ export function effectiveRules(rules, { banner, format, storeId } = {}) {
   return [...best.values()];
 }
 
-function ruleFor(rules, groups, catA, catB, scope) {
+export function ruleFor(rules, groups, catA, catB, scope) {
   let found = null;
   for (const r of rules) {
     if (r.scope !== scope) continue;
@@ -74,22 +75,46 @@ export function blockNeighbors(plan, settings) {
   // same run: walk each gondola's sections in order and note the owner of each
   const owner = new Map();
   for (const b of plan.blocks || []) for (const sec of blockSections(plan, b)) owner.set(sec.sectionId, b.id);
-  for (const g of plan.gondolas || []) {
+  for (const g of gondolaRuns(plan)) {
     let prev = null;
     for (const sec of g.sections) { const o = owner.get(sec.id) || null; if (prev && o && o !== prev) add(prev, o, "same_run"); if (o) prev = o; }
   }
   // consecutive spans inside one block continue onto the next gondola: neighbors of the last block on a path are not inferred here
   // facing across an aisle
-  const boxes = (plan.gondolas || []).map((g) => ({ g, box: gondolaBox(g) })).filter((x) => x.box);
+  const boxes = gondolaRuns(plan).map((g) => ({ g, box: gondolaBox(g) })).filter((x) => x.box);
   for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
     const A = boxes[i], B = boxes[j];
+    if (A.g.kind === "endcap" || B.g.kind === "endcap") continue; // end caps are handled below
     if (A.box.axis !== B.box.axis) continue;
     const [a0, a1] = across(A.box), [b0, b1] = across(B.box);
     const gap = Math.max(b0 - a1, a0 - b1);
     if (gap < 0 || gap > s.facingMaxAisleIn) continue;
+    const backToBack = A.g.parentId && A.g.parentId === B.g.parentId; // the two sides of one gondola
+    if (!backToBack) { // across an aisle only the side turned toward the other gondola faces it
+      const gapTo = (X, Y) => { const [x0, x1] = across(X.box), [y0, y1] = across(Y.box); return Math.max(y0 - x1, x0 - y1); };
+      const nearer = (X, Y) => boxes.some((Z) => Z !== X && Z.g.parentId && Z.g.parentId === X.g.parentId && Z.box.axis === Y.box.axis && gapTo(Z, Y) < gapTo(X, Y) - 0.5);
+      if (nearer(A, B) || nearer(B, A)) continue;
+    }
     // blocks on each gondola, by where they sit along the axis
     const place = (G) => { const list = []; for (const b of plan.blocks || []) for (const sec of blockSections(plan, b)) if (sec.gondolaId === G.g.id) { const base = along(G.box)[0]; list.push({ blockId: b.id, from: base + sec.startInGondola, to: base + sec.startInGondola + sec.widthIn }); } return list; };
-    for (const pa of place(A)) for (const pb of place(B)) if (Math.min(pa.to, pb.to) - Math.max(pa.from, pb.from) > 1) add(pa.blockId, pb.blockId, "facing");
+    for (const pa of place(A)) for (const pb of place(B)) if (Math.min(pa.to, pb.to) - Math.max(pa.from, pb.from) > 1) add(pa.blockId, pb.blockId, backToBack ? "back_to_back" : "facing");
+  }
+  // end caps: a cap that touches the end of a run is a neighbour of the block on that end section ("same run")
+  const caps = boxes.filter((x) => x.g.kind === "endcap"), runs = boxes.filter((x) => x.g.kind !== "endcap");
+  for (const C of caps) {
+    const capOwners = new Set(C.g.sections.map((sec) => owner.get(sec.id)).filter(Boolean));
+    if (!capOwners.size) continue;
+    for (const R of runs) {
+      const x = R.box.axis === "x";
+      const [runStart, runEnd] = along(R.box);
+      const capAlong = x ? [C.box.x0, C.box.x1] : [C.box.y0, C.box.y1];
+      const capCross = x ? [C.box.y0, C.box.y1] : [C.box.x0, C.box.x1], runCross = across(R.box);
+      if (Math.min(capCross[1], runCross[1]) - Math.max(capCross[0], runCross[0]) <= 1) continue; // not across the end of this run
+      const secs = R.g.sections;
+      const endSec = Math.abs(capAlong[0] - runEnd) <= 6 ? secs[secs.length - 1] : Math.abs(capAlong[1] - runStart) <= 6 ? secs[0] : null;
+      const endOwner = endSec ? owner.get(endSec.id) : null;
+      if (endOwner) for (const co of capOwners) add(endOwner, co, "same_run");
+    }
   }
   return [...pairs.values()];
 }

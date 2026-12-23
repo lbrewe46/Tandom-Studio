@@ -302,7 +302,7 @@ const HELP_SECTIONS = [
     id: "assortment",
     title: "Assortment",
     blocks: [
-      { type: "p", text: "The **Assortment Planner** (Admins and Category Managers; switch to it from the buttons at the top, between Event Planner and Space Planner) helps you decide which new items earn shelf space, and what comes out to make room. Choose a **Category**, who to **look at** (all stores, a region, a store cluster, a format or one store), the **Period** and what to **compare with**." },
+      { type: "p", text: "The **Assortment Planner** (Admins and Category Managers; switch to it from the buttons at the top, between Event Planner and Floor Planning) helps you decide which new items earn shelf space, and what comes out to make room. Choose a **Category**, who to **look at** (all stores, a region, a store cluster, a format or one store), the **Period** and what to **compare with**." },
       { type: "ul", items: [
         "**Segments:** list the product attributes in the order a shopper decides at the shelf (for cereal: Age group, then Sugar level, then Brand). The table splits the category that way and shows each segment's sales, share of sales, share of shelf space, space index (over 100 earns more than the room it takes), growth, and which segment holds the most space.",
         "**Slow movers:** every item ranked slowest first by units per store per week, with the bottom quarter flagged. Compare across regions, clusters, formats or stores to see where an item is slow in most places versus just one.",

@@ -105,6 +105,20 @@ select t_ok('category manager returns a plan', $$update floor_plans set status =
 select t_denied('category manager cannot approve a plan they created', $$update floor_plans set status = 'approved' where id = 'fp-cmown'$$);
 select t_denied('category manager cannot write a blueprint', $$insert into blueprints (id, name, data) values ('x4', 'x', '{}')$$);
 
+-- ====================== adjacency rules setting ======================
+select t_as('00000000-0000-0000-0000-00000000fa01');
+select t_ok('floor planner saves the adjacency rules', $$insert into app_settings (key, value) values ('settings:floorplan-adjacency', '{"rules":[]}')$$);
+select t_ok('floor planner changes them', $$update app_settings set value = '{"rules":[1]}' where key = 'settings:floorplan-adjacency'$$);
+select t_denied('floor planner cannot write another setting', $$insert into app_settings (key, value) values ('settings:other', '{}')$$);
+select t_zero('floor planner cannot change the floor plan settings', $$update app_settings set value = '{"pendingLeadDays": 1}' where key = 'settings:floorplan'$$);
+select t_as('00000000-0000-0000-0000-00000000fa02');
+select t_zero('store design team cannot write the rules', $$update app_settings set value = '{}' where key = 'settings:floorplan-adjacency'$$);
+select t_as('00000000-0000-0000-0000-00000000fa05');
+select t_expect('a store user can read them', $$select 1 from app_settings where key = 'settings:floorplan-adjacency'$$, 1);
+select t_zero('a store user cannot change them', $$update app_settings set value = '{}' where key = 'settings:floorplan-adjacency'$$);
+select t_as('00000000-0000-0000-0000-00000000fa03');
+select t_ok('category manager can write them', $$update app_settings set value = '{"rules":[2]}' where key = 'settings:floorplan-adjacency'$$);
+
 -- ====================== Admin ======================
 select t_as('00000000-0000-0000-0000-00000000fa04');
 select t_ok('admin creates a plan', $$insert into floor_plans (id, store_id, name, data) values ('fp-admin', 'fs1', 'Admin plan', '{}')$$);

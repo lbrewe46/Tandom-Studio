@@ -10,7 +10,7 @@ const { ft, feetLabel, makeGondola, makeBlock, makePlacement, makePath, makeFloo
   effectiveRules, scoreLayout, blockNeighbors, compareNeighbors, GROCERY_STARTER_RULES, GROCERY_STARTER_GROUPS,
   parseLength, parseFixtureLabel, matchLabels, gondolaFromOutline, can, visibleFloorPlans, canEditPlan, canApprovePlan,
   readBlueprint, flatten, parseDxfStructure, cleanText, sectionRects, planBounds, spansFromSections, createBlock, addSectionsToBlock, removeSectionsFromBlock, deleteBlock, addPlacement, movePlacement, updatePlacement,
-  blockStats, selectionTotals, totalsByName, addGondola, moveGondola, updateGondola, setSectionWidth, removeGondola, compactUnderlay, underlayPathData, blueprintFromImport, newFloorPlan, clipToFixtures, resolveStatuses, parsePsaDoors, planToRow, planFromRow, blueprintToRow, blueprintFromRow } = fp;
+  blockStats, selectionTotals, totalsByName, addGondola, moveGondola, updateGondola, setSectionWidth, removeGondola, compactUnderlay, underlayPathData, blueprintFromImport, newFloorPlan, clipToFixtures, resolveStatuses, parsePsaDoors, librarySummaries, sizeOptions, linkPlacements, linkReport, syncPlacementsFromLibrary, doorChecks, resizeNeeds, resizeRequestsAcrossPlans, emptyDoc, starterDoc, normalizeDoc, validateRule, addRule, updateRule, deleteRule, acceptSuggestions, setGroup, deleteGroup, copyRules, rulesToCsv, rulesFromCsv, applyUpload, gondolaBox, gondolaRuns, gondolaById, isDoubleSided, setGondolaSides, addEndCap, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, buildMatrix, matrixCategories, neighboursOfBlock, wantedNeighbours, planToRow, planFromRow, blueprintToRow, blueprintFromRow } = fp;
 
 let passed = 0;
 const test = (name, fn) => { try { fn(); passed++; console.log("  ok  " + name); } catch (e) { console.error("FAIL " + name + "\n", e); process.exitCode = 1; } };
@@ -449,6 +449,255 @@ test("a small drawing in feet: units read from the header or guessed from size, 
     assert.ok(dairy && Math.abs(Math.max(dairy.w, dairy.h) - 228) < 2); // 19 ft, not joined to its neighbour
     assert.ok(r.fixtures.find((f) => f.label === "MEAT AND DELI" && Math.abs(gondolaLengthIn(f.gondola) - 240) < 2));
   }
+});
+
+console.log("link to planograms");
+const lib = (extra = []) => [
+  { id: "cer8", name: "Cereal 8ft", category: "Cereal", status: "live", eventDate: "2026-01-05", sections: [{ width: 48 }, { width: 48 }] },
+  { id: "cer16", name: "Cereal 16ft", category: "Cereal", status: "wip", eventDate: "", sections: [{ width: 48 }, { width: 48 }, { width: 48 }, { width: 48 }] },
+  { id: "cer12", name: "Cereal 12ft", category: "Cereal", status: "approved", eventDate: "2027-02-01", sections: [{ width: 48 }, { width: 48 }, { width: 48 }] },
+  { id: "old", name: "Cereal old", category: "Cereal", status: "historical", sections: [{ width: 96 }] },
+  { id: "milk", name: "Dairy 3 door", category: "Dairy", status: "live", sections: [{ width: 30 }, { width: 30 }, { width: 30 }] },
+  { id: "milk4", name: "Dairy 4 door", category: "Dairy", status: "live", sections: [{ width: 30 }, { width: 30 }, { width: 30 }, { width: 30 }] }, ...extra];
+test("library summaries carry width, door count and the effective status on the day", () => {
+  const L = librarySummaries(lib(), { today: "2027-01-20" });
+  const c12 = L.find((p) => p.id === "cer12"); assert.equal(c12.widthIn, 144); assert.equal(c12.doors, 3); assert.equal(c12.status, "pending"); // 3 weeks before 2027-02-01 is 01-11
+  assert.equal(librarySummaries(lib(), { today: "2026-12-01" }).find((p) => p.id === "cer12").status, "approved");
+});
+test("size options: the category's sizes, nearest the wanted width first, retired ones left out", () => {
+  const L = librarySummaries(lib(), { today: "2026-12-23" });
+  assert.deepEqual(sizeOptions(L, "cereal", { targetIn: 150 }).map((p) => p.id), ["cer12", "cer16", "cer8"]);
+  assert.ok(!sizeOptions(L, "cereal").some((p) => p.id === "old")); assert.ok(sizeOptions(L, "cereal", { includeHistorical: true }).some((p) => p.id === "old"));
+});
+test("a placement is checked against the library: resized, missing, retired, not ready for the plan's date", () => {
+  let plan = createBlock(mk(), { name: "Cereal", refs: refs("g1", 0, 1) }).plan; const bid = plan.blocks[0].id;
+  plan = addPlacement(plan, { blockId: bid, planogramId: "cer8", name: "Cereal 8ft", widthIn: 80 }).plan; // placed when it was 80 in wide, library now 96
+  let r = linkPlacements(plan, librarySummaries(lib(), { today: "2026-12-23" }), { today: "2026-12-23" });
+  assert.deepEqual(r[0].issues.map((i) => i.type), ["planogram_resized"]); near(r[0].issues[0].libraryIn, 96);
+  plan = { ...plan, eventDate: "2027-03-01", placements: [{ ...plan.placements[0], planogramId: "cer16", widthIn: 192 }] };
+  r = linkPlacements(plan, librarySummaries(lib(), { today: "2026-12-23" }), { today: "2026-12-23" });
+  assert.ok(r[0].issues.some((i) => i.type === "planogram_not_ready" && i.planogramStatus === "wip"));
+  plan = { ...plan, placements: [{ ...plan.placements[0], planogramId: "cer12", widthIn: 144 }] };
+  assert.ok(!linkPlacements(plan, librarySummaries(lib(), { today: "2026-12-23" }), { today: "2026-12-23" })[0].issues.some((i) => i.type === "planogram_not_ready")); // approved for 02-01, before the plan's 03-01
+  assert.deepEqual(linkPlacements({ ...plan, placements: [{ ...plan.placements[0], planogramId: "gone" }] }, [], {})[0].issues.map((i) => i.type), ["planogram_missing"]);
+  assert.deepEqual(linkPlacements({ ...plan, placements: [{ ...plan.placements[0], planogramId: "old", widthIn: 96 }] }, librarySummaries(lib(), {}), {})[0].issues.map((i) => i.type), ["planogram_retired"]);
+  assert.deepEqual(linkPlacements({ ...plan, placements: [{ ...plan.placements[0], planogramId: null, exists: false }] }, [], {})[0].issues.map((i) => i.type), ["to_be_drafted"]);
+});
+test("syncing pulls the library's width and section cuts into the placement; width then drives the block's feet", () => {
+  let plan = createBlock(mk(), { name: "Cereal", refs: refs("g1", 0, 1, 2) }).plan; const bid = plan.blocks[0].id;
+  plan = addPlacement(plan, { blockId: bid, planogramId: "cer8", name: "old name", widthIn: 80 }).plan;
+  const L = librarySummaries(lib(), {}); const s = syncPlacementsFromLibrary(plan, L);
+  assert.equal(s.changed, 1); assert.equal(s.plan.placements[0].widthIn, 96); assert.deepEqual(s.plan.placements[0].sectionWidthsIn, [48, 48]); assert.equal(s.plan.placements[0].name, "Cereal 8ft");
+  assert.equal(syncPlacementsFromLibrary(s.plan, L).changed, 0);
+  assert.equal(blockStats(s.plan)[0].planogramIn, 96); assert.equal(blockStats(s.plan)[0].leftoverIn, 48);
+  const edited = updatePlacement(s.plan, s.plan.placements[0].id, { widthIn: 100 }).plan; assert.equal(edited.placements[0].sectionWidthsIn, undefined); // a typed width no longer matches the cuts
+});
+test("section cuts from the library feed the existing section mismatch check", () => {
+  let plan = createBlock(mk(), { name: "Cereal", refs: refs("g1", 0, 1) }).plan;
+  plan = addPlacement(plan, { blockId: plan.blocks[0].id, planogramId: "x", name: "x", widthIn: 96, sectionWidthsIn: [48, 48] }).plan; assert.ok(!validateFloorPlan(plan).some((i) => i.type === "section_mismatch"));
+  plan = setSectionWidth(plan, "g1", 1, 36).plan; // physical section is now 36, the planogram section is still 48
+  assert.ok(validateFloorPlan(plan).some((i) => i.type === "section_mismatch"));
+});
+test("resize needs: a longer block wants a longer planogram, a shorter block a shorter one; to-be-drafted when no library size fits", () => {
+  let plan = createBlock(mk(), { name: "Cereal", refs: refs("g1", 0, 1, 2, 3) }).plan; // 16 ft
+  plan = addPlacement(plan, { blockId: plan.blocks[0].id, planogramId: "cer8", name: "Cereal 8ft", widthIn: 96 }).plan;
+  const L = librarySummaries(lib(), {});
+  let n = resizeNeeds(plan, L); assert.equal(n.length, 1); assert.equal(n[0].reason, "block_longer"); assert.equal(n[0].toIn, 192); assert.equal(n[0].exactSizeExists, true); assert.equal(n[0].options[0].id, "cer16");
+  plan = removeSectionsFromBlock(plan, plan.blocks[0].id, refs("g1", 2, 3)).plan; // 8 ft again
+  assert.equal(resizeNeeds(plan, L).length, 0);
+  plan = removeSectionsFromBlock(plan, plan.blocks[0].id, refs("g1", 1)).plan; // 4 ft block, 8 ft planogram
+  n = resizeNeeds(plan, L); assert.equal(n[0].reason, "block_shorter"); assert.equal(n[0].toIn, 48); assert.equal(n[0].toBeDrafted, true);
+});
+test("cooler doors: the planogram's door count has to equal the doors under it", () => {
+  let plan = addGondola(mk(), { id: "c1", label: "Dairy", kind: "cooler", sections: [30, 30, 30, 30], x: 500, y: 0 }).plan;
+  plan = createBlock(plan, { name: "Dairy", refs: refs("c1", 0, 1, 2, 3) }).plan; const bid = plan.blocks[0].id;
+  const L = librarySummaries(lib([{ id: "wide3", name: "Dairy 3 wide doors", category: "Dairy", status: "live", sections: [{ width: 40 }, { width: 40 }, { width: 40 }] }]), {});
+  let p1 = addPlacement(plan, { blockId: bid, planogramId: "milk4", name: "Dairy 4 door", widthIn: 120 }).plan;
+  assert.equal(doorChecks(p1, L).length, 0);
+  let p2 = addPlacement(plan, { blockId: bid, planogramId: "wide3", name: "Dairy 3 wide doors", widthIn: 120 }).plan; // 3 doors of 40 in on 4 doors of 30 in
+  assert.deepEqual(doorChecks(p2, L).map((i) => [i.type, i.planogramDoors, i.blockDoors]), [["door_count_mismatch", 3, 4]]);
+  assert.equal(doorChecks(mk(), L).length, 0); // dry gondolas are not checked this way
+  const rep = linkReport(p2, lib([{ id: "wide3", name: "x", category: "Dairy", status: "live", sections: [{ width: 40 }, { width: 40 }, { width: 40 }] }]), { today: "2026-12-23" });
+  assert.equal(rep.counts.door_count_mismatch, 1); assert.equal(rep.linked, 1); assert.equal(rep.total, 1);
+});
+
+test("resize requests across plans: grouped by planogram and size, earliest event date first, retired plans left out", () => {
+  const build = (id, name, date, status, placedId, placedIn) => {
+    let plan = createBlock(mk(), { name: "Cereal", refs: refs("g1", 0, 1, 2, 3) }).plan; // 16 ft block
+    plan = addPlacement(plan, { blockId: plan.blocks[0].id, planogramId: placedId, name: "Cereal 8ft", widthIn: placedIn }).plan;
+    return { ...plan, id, name, storeId: "s" + id, status, eventDate: date };
+  };
+  const plans = [build("1", "Store 1", "2027-04-01", "wip", "cer8", 96), build("2", "Store 2", "2027-03-01", "approved", "cer8", 96), build("3", "Store 3", "2027-02-01", "historical", "cer8", 96), build("4", "Store 4", "2027-05-01", "wip", "cer16", 192)];
+  const r = resizeRequestsAcrossPlans(plans, lib(), { today: "2026-12-23" });
+  assert.equal(r.length, 1); assert.equal(r[0].planogramId, "cer8"); assert.equal(r[0].toIn, 192); assert.equal(r[0].toBeDrafted, false);
+  assert.deepEqual(r[0].plans.map((p) => p.planId), ["1", "2"]); assert.equal(r[0].earliestDate, "2027-03-01");
+  const none = lib().filter((p) => p.id !== "cer16"); // no 16 ft planogram in the library: the same request is a new size to draft
+  assert.equal(resizeRequestsAcrossPlans(plans.slice(0, 2), none, { today: "2026-12-23" })[0].toBeDrafted, true);
+});
+
+console.log("adjacency rules editor");
+const ctx = { by: "u1", now: "2026-12-23T00:00:00Z" };
+test("rules are validated: both sides, not the same, a real strength and scope, a level id below retailer, no duplicates", () => {
+  const ok = { a: "Cereal", b: "Milk", strength: "prefer", scope: "same_run" };
+  assert.equal(validateRule(ok, []).ok, true);
+  assert.equal(validateRule({ ...ok, b: "" }, []).error, "both_sides_required"); assert.equal(validateRule({ ...ok, b: "cereal" }, []).error, "same_category");
+  assert.equal(validateRule({ ...ok, strength: "love" }, []).error, "bad_strength"); assert.equal(validateRule({ ...ok, scope: "far" }, []).error, "bad_scope");
+  assert.equal(validateRule({ ...ok, level: "format" }, []).error, "level_id_required"); assert.equal(validateRule({ ...ok, level: "format", levelId: "Convenience" }, []).ok, true);
+  assert.equal(validateRule({ ...ok, a: "Milk", b: "Cereal" }, [{ ...ok, id: "x", level: "retailer" }]).error, "duplicate"); // order does not matter
+  assert.equal(validateRule({ ...ok, a: "Milk", b: "Cereal" }, [{ ...ok, id: "x" }], "x").ok, true); // editing the rule itself
+});
+test("add, change and delete a rule; every change is written to the history, newest first", () => {
+  let d = emptyDoc(); let r = addRule(d, { a: "Cereal", b: "Milk", strength: "prefer", scope: "same_run", note: "breakfast" }, ctx); assert.ok(r.ok); d = r.doc;
+  assert.equal(d.rules.length, 1); assert.equal(d.rules[0].suggested, false);
+  const u = updateRule(d, d.rules[0].id, { strength: "strongly_prefer" }, ctx); d = u.doc; assert.equal(d.rules[0].strength, "strongly_prefer");
+  assert.equal(addRule(d, { a: "Milk", b: "Cereal", strength: "prefer", scope: "same_run" }, ctx).error, "duplicate");
+  d = deleteRule(d, d.rules[0].id, ctx).doc; assert.equal(d.rules.length, 0);
+  assert.deepEqual(d.history.map((h) => h.action), ["delete", "update", "add"]); assert.equal(d.history[0].by, "u1");
+  assert.equal(deleteRule(d, "nope", ctx).error, "unknown_rule");
+});
+test("starter suggestions stay marked until accepted; editing a suggestion accepts it", () => {
+  let d = starterDoc(); assert.ok(d.rules.length > 20 && d.rules.every((r) => r.suggested));
+  const first = d.rules[0].id; d = updateRule(d, first, { note: "mine" }, ctx).doc; assert.equal(d.rules.find((r) => r.id === first).suggested, false);
+  const acc = acceptSuggestions(d, null, ctx); assert.ok(acc.changed > 20); assert.ok(acc.doc.rules.every((r) => !r.suggested)); assert.equal(acceptSuggestions(acc.doc, null, ctx).changed, 0);
+});
+test("groups: added, changed, and not removable while a rule uses them", () => {
+  let d = emptyDoc(); d = setGroup(d, "Breakfast Items", ["Cereal", "Granola", "Cereal"], ctx).doc; assert.deepEqual(d.groups.breakfast_items, ["Cereal", "Granola"]);
+  assert.equal(setGroup(d, "x", [], ctx).error, "group_empty"); assert.equal(setGroup(d, " ", ["a"], ctx).error, "group_name_required");
+  d = addRule(d, { a: "group:breakfast_items", b: "Milk", strength: "prefer", scope: "same_department" }, ctx).doc;
+  assert.equal(deleteGroup(d, "breakfast_items", ctx).error, "group_in_use");
+  d = deleteRule(d, d.rules[0].id, ctx).doc; assert.equal(deleteGroup(d, "breakfast_items", ctx).ok, true);
+});
+test("copy the rules of one level to another; rules already there are left alone", () => {
+  let d = emptyDoc();
+  d = addRule(d, { a: "Cereal", b: "Milk", strength: "prefer", scope: "same_run", level: "format", levelId: "Large" }, ctx).doc;
+  d = addRule(d, { a: "Chips", b: "Soda", strength: "prefer", scope: "same_run", level: "format", levelId: "Large" }, ctx).doc;
+  d = addRule(d, { a: "Chips", b: "Soda", strength: "keep_apart", scope: "same_run", level: "store", levelId: "S1" }, ctx).doc;
+  const c = copyRules(d, { level: "format", levelId: "Large" }, { level: "store", levelId: "S1" }, ctx); assert.equal(c.copied, 1);
+  assert.equal(c.doc.rules.filter((r) => r.level === "store" && r.levelId === "S1").length, 2);
+  assert.equal(c.doc.rules.find((r) => r.level === "store" && r.a === "Chips").strength, "keep_apart"); // the store's own rule is kept
+  assert.equal(copyRules(c.doc, { level: "format", levelId: "Large" }, { level: "store", levelId: "S1" }, ctx).copied, 0);
+});
+test("the store's own level wins over the format and retailer defaults", () => {
+  let d = emptyDoc();
+  d = addRule(d, { a: "Chips", b: "Soda", strength: "prefer", scope: "same_run" }, ctx).doc;
+  d = addRule(d, { a: "Chips", b: "Soda", strength: "keep_apart", scope: "same_run", level: "store", levelId: "S1" }, ctx).doc;
+  assert.equal(effectiveRules(d.rules, { storeId: "S1" })[0].strength, "keep_apart"); assert.equal(effectiveRules(d.rules, { storeId: "S2" })[0].strength, "prefer");
+});
+test("spreadsheet in and out: round trip, friendly strength and scope words, bad rows reported with their row number", () => {
+  let d = emptyDoc(); d = addRule(d, { a: "Cereal", b: "Milk, whole", strength: "prefer", scope: "same_run", note: 'say "hi"' }, ctx).doc;
+  const back = rulesFromCsv(rulesToCsv(d.rules)); assert.equal(back.errors.length, 0); assert.equal(back.rules[0].b, "Milk, whole"); assert.equal(back.rules[0].note, 'say "hi"');
+  const csv = ["Category A,Category B,Strength,Scope,Level,Level id,Note", "Pasta,Pasta Sauce,Strongly prefer next to,same run,,,", "Chips,Chips,prefer,same_run", "Soda,Water,adore,same_run", "Rice,Beans,keep apart,facing,format,Large,", "Tea,Coffee,prefer,sideways"].join("\n");
+  const r = rulesFromCsv(csv); assert.equal(r.rules.length, 2); assert.equal(r.rules[0].strength, "strongly_prefer"); assert.equal(r.rules[0].scope, "same_run"); assert.equal(r.rules[1].scope, "facing");
+  assert.deepEqual(r.errors.map((e) => [e.row, e.error]), [[3, "same_category"], [4, "bad_strength"], [6, "bad_scope"]]);
+  const merged = applyUpload(emptyDoc(), r.rules, ctx); assert.deepEqual([merged.added, merged.changed], [2, 0]); assert.equal(merged.doc.history[0].action, "upload");
+  const again = applyUpload(merged.doc, [{ ...r.rules[0], strength: "prefer" }], ctx); assert.deepEqual([again.added, again.changed], [0, 1]);
+});
+test("matrix: the strength in force for each pair, through groups too", () => {
+  let d = emptyDoc(); d = setGroup(d, "bf", ["Cereal", "Granola"], ctx).doc;
+  d = addRule(d, { a: "group:bf", b: "Milk", strength: "prefer", scope: "same_run" }, ctx).doc; d = addRule(d, { a: "Soda", b: "Milk", strength: "keep_apart", scope: "same_run" }, ctx).doc;
+  const cats = matrixCategories(d); assert.deepEqual(cats, ["Cereal", "Granola", "Milk", "Soda"]);
+  const m = buildMatrix(d.rules, d.groups, cats, "same_run");
+  assert.equal(m["Cereal|Milk"].strength, "prefer"); assert.equal(m["Cereal|Milk"].viaGroup, true); assert.equal(m["Granola|Milk"].strength, "prefer"); assert.equal(m["Milk|Soda"].strength, "keep_apart"); assert.equal(m["Cereal|Soda"], undefined);
+  assert.equal(Object.keys(buildMatrix(d.rules, d.groups, cats, "facing")).length, 0);
+});
+test("while placing: each neighbour of a block is judged by the rules, against first; wanted neighbours listed", () => {
+  let plan = mk(); plan = createBlock(plan, { name: "Cereal", refs: refs("g1", 0, 1) }).plan; plan = createBlock(plan, { name: "Soda", refs: refs("g1", 2) }).plan; plan = createBlock(plan, { name: "Candy", refs: refs("g1", 3) }).plan;
+  let d = emptyDoc(); d = addRule(d, { a: "Cereal", b: "Soda", strength: "keep_apart", scope: "same_run", note: "no reason" }, ctx).doc; d = addRule(d, { a: "Cereal", b: "Milk", strength: "prefer", scope: "same_run" }, ctx).doc;
+  const cerealId = plan.blocks[0].id; const n = neighboursOfBlock(plan, cerealId, d.rules, d.groups);
+  assert.deepEqual(n.map((x) => [x.name, x.verdict]), [["Soda", "against"]]); assert.equal(n[0].note, "no reason");
+  const sodaId = plan.blocks[1].id; assert.deepEqual(neighboursOfBlock(plan, sodaId, d.rules, d.groups).map((x) => [x.name, x.verdict]), [["Cereal", "against"], ["Candy", "no_rule"]]);
+  assert.deepEqual(wantedNeighbours(d.rules, d.groups, "Cereal").map((x) => x.category), ["Milk"]);
+});
+
+console.log("gondola tools");
+const gp = () => { let p = newFloorPlan({ name: "G" }); p = addGondola(p, { id: "gx", label: "Aisle", lengthIn: 96, sectionIn: 48, x: 100, y: 200 }).plan; return p; };
+test("a locked gondola cannot be moved, turned, resized or deleted until unlocked; names still change", () => {
+  let p = setGondolaLocked(gp(), "gx", true).plan;
+  for (const r of [moveGondola(p, "gx", 10, 0), rotateGondola(p, "gx"), updateGondola(p, "gx", { x: 5 }), updateGondola(p, "gx", { depthIn: 30 }), setSectionWidth(p, "gx", 0, 40), addSectionsToGondola(p, "gx", { count: 1 }), removeSectionsFromGondola(p, "gx", 1), removeGondola(p, "gx")]) { assert.equal(r.ok, false); assert.equal(r.error, "gondola_locked"); }
+  assert.equal(updateGondola(p, "gx", { label: "Renamed", x: 100 }).ok, true); // an unchanged x is not a move
+  assert.equal(updateGondola(p, "gx", { label: "Renamed" }).plan.gondolas[0].label, "Renamed");
+  p = setGondolaLocked(p, "gx", false).plan; assert.equal(moveGondola(p, "gx", 10, 5).plan.gondolas[0].x, 110);
+  assert.equal(setGondolaLocked(p, "nope", true).error, "unknown_gondola");
+});
+test("everything that comes from a blueprint import starts locked, hand drawn gondolas do not", () => {
+  const bp = blueprintFromImport({ units: { chosen: "inches" }, fixtures: [{ outlineId: "o1", gondola: makeGondola({ id: "o1", lengthIn: 96, x: 0, y: 0 }) }], unmatchedOutlines: [{ id: "o2", x0: 200, y0: 0, x1: 296, y1: 24, w: 96, h: 24 }], underlay: [] }, { name: "x", include: ["o1", "o2"] });
+  assert.ok(bp.gondolas.length === 2 && bp.gondolas.every((g) => g.locked));
+  assert.equal(gp().gondolas[0].locked, undefined);
+  assert.ok(newFloorPlan({ name: "p", blueprint: bp }).gondolas.every((g) => g.locked));
+});
+test("turning a gondola keeps its middle where it was", () => {
+  const p = rotateGondola(gp(), "gx").plan; const g = p.gondolas[0]; assert.equal(g.angle, 90);
+  const b = gondolaBox(g); assert.deepEqual([(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2], [148, 212]); assert.deepEqual([b.x1 - b.x0, b.y1 - b.y0], [24, 96]);
+  assert.equal(rotateGondola(p, "gx").plan.gondolas[0].angle, 0);
+});
+test("sections can be added to the end and removed from it, but not while a block covers them or the last one", () => {
+  let p = addSectionsToGondola(gp(), "gx", { count: 2, widthIn: 36 }).plan; const g = p.gondolas[0];
+  assert.deepEqual(g.sections.map((s) => s.widthIn), [48, 48, 36, 36]); assert.equal(new Set(g.sections.map((s) => s.id)).size, 4);
+  assert.equal(addSectionsToGondola(p, "gx", { count: 0 }).error, "width_required");
+  p = createBlock(p, { name: "Cereal", refs: refs("gx", 0, 2) }).plan;
+  assert.equal(removeSectionsFromGondola(p, "gx", 2).error, "sections_in_use"); // the block covers sections 1 to 3
+  assert.equal(removeSectionsFromGondola(p, "gx", 1).ok, true); // the last one is free
+  p = deleteBlock(p, p.blocks[0].id).plan; assert.deepEqual(removeSectionsFromGondola(p, "gx", 2).plan.gondolas[0].sections.length, 2);
+  assert.equal(removeSectionsFromGondola(p, "gx", 4).error, "keep_one_section");
+  let q = createBlock(gp(), { name: "Milk", refs: refs("gx", 0) }).plan; q = addSectionsToGondola(q, "gx", { count: 2 }).plan;
+  assert.equal(removeSectionsFromGondola(q, "gx", 2).ok, true); // the block only covers the first section
+});
+test("snap rounds to the grid", () => { assert.equal(snapIn(14), 12); assert.equal(snapIn(15), 18); assert.equal(snapIn(-4, 12), 0); });
+
+console.log("gondola sides and end caps");
+const dp = () => { let p = newFloorPlan({ name: "D" }); p = addGondola(p, { id: "gd", label: "Aisle", lengthIn: 96, sectionIn: 48, depthIn: 24, x: 0, y: 0, doubleSided: true }).plan; return p; };
+test("a double-sided gondola has two sides, each with its own sections, sharing the depth", () => {
+  const p = dp(); const runs = gondolaRuns(p); assert.deepEqual(runs.map((r) => r.id), ["gd", "gd~B"]);
+  assert.deepEqual(runs.map((r) => r.depthIn), [12, 12]); assert.deepEqual([runs[0].y, runs[1].y], [0, 12]);
+  assert.equal(isDoubleSided(p.gondolas[0]), true); assert.equal(gondolaById(p, "gd~B").sections.length, 2); assert.equal(gondolaById(p, "gd").depthIn, 12);
+  assert.equal(new Set(runs.flatMap((r) => r.sections.map((x) => x.id))).size, 4);
+  const q = addGondola(newFloorPlan({ name: "S" }), { id: "gs", lengthIn: 96, depthIn: 24 }).plan; assert.equal(gondolaById(q, "gs~B"), null); assert.equal(gondolaById(q, "gs").depthIn, 24); // single-sided is unchanged
+  const v = addGondola(newFloorPlan({ name: "V" }), { id: "gv", lengthIn: 96, depthIn: 24, angle: 90, x: 10, y: 20, doubleSided: true }).plan;
+  assert.deepEqual([gondolaById(v, "gv~B").x, gondolaById(v, "gv~B").y], [22, 20]);
+});
+test("blocks sit on one side; both sides count in the totals and in the unassigned check", () => {
+  let p = dp(); p = createBlock(p, { name: "Cereal", refs: refs("gd", 0, 1) }).plan; p = createBlock(p, { name: "Pasta", refs: refs("gd~B", 0) }).plan;
+  assert.equal(p.blocks.length, 2); assert.deepEqual(p.blocks.map((b) => b.spans[0].gondolaId), ["gd", "gd~B"]);
+  assert.equal(createBlock(p, { name: "Dup", refs: refs("gd~B", 0) }).error, "sections_taken"); // a section is owned once, per side
+  const t = totalsByName(p); assert.equal(t.totalIn, 192); assert.equal(t.unassignedIn, 48);
+  assert.equal(validateFloorPlan(p).find((i) => i.type === "unassigned_sections").gondolaId, "gd~B");
+});
+test("the two sides of one gondola are 'back to back', not 'facing'", () => {
+  let p = dp(); p = createBlock(p, { name: "Cereal", refs: refs("gd", 0, 1) }).plan; p = createBlock(p, { name: "Milk", refs: refs("gd~B", 0, 1) }).plan;
+  const n = blockNeighbors(p); assert.deepEqual(n.map((x) => x.scope), ["back_to_back"]);
+  let r = addGondola(p, { id: "g2", lengthIn: 96, x: 0, y: 60, depthIn: 24 }).plan; r = createBlock(r, { name: "Soda", refs: refs("g2", 0, 1) }).plan;
+  assert.deepEqual(blockNeighbors(r).map((x) => x.scope).sort(), ["back_to_back", "facing"]);
+});
+test("an end cap is a neighbour of the block on the end it closes", () => {
+  let p = dp(); p = createBlock(p, { name: "Cereal", refs: refs("gd", 0) }).plan; p = createBlock(p, { name: "Granola", refs: refs("gd", 1) }).plan;
+  const cap = addEndCap(p, "gd", { end: "far" }); assert.ok(cap.ok); p = cap.plan;
+  assert.equal(cap.gondola.kind, "endcap"); assert.equal(cap.gondola.angle, 90);
+  const capId = cap.gondola.id; p = createBlock(p, { name: "Promo", refs: refs(capId, 0) }).plan;
+  const names = new Map(p.blocks.map((b) => [b.id, b.name]));
+  const pairs = blockNeighbors(p).map((x) => [names.get(x.a), names.get(x.b)].sort().join("+")).sort();
+  assert.deepEqual(pairs, ["Cereal+Granola", "Granola+Promo"]); // the cap closes the far end, which is Granola, not Cereal
+  const near = addEndCap(dp(), "gd", { end: "near" }); assert.ok(gondolaBox(near.gondola).x1 <= 0.001);
+});
+test("sides can be switched on and off; off is refused while a block sits on side B; deleting removes both sides' blocks", () => {
+  let p = addGondola(newFloorPlan({ name: "T" }), { id: "g1", lengthIn: 96, sectionIn: 48 }).plan;
+  p = setGondolaSides(p, "g1", true).plan; assert.deepEqual(p.gondolas[0].sectionsB.map((s) => s.widthIn), [48, 48]);
+  p = createBlock(p, { name: "A", refs: refs("g1", 0) }).plan; p = createBlock(p, { name: "B", refs: refs("g1~B", 1) }).plan;
+  assert.equal(setGondolaSides(p, "g1", false).error, "sections_in_use");
+  const gone = removeGondola(p, "g1").plan; assert.equal(gone.blocks.length, 0);
+  p = deleteBlock(p, p.blocks[1].id).plan; const single = setGondolaSides(p, "g1", false).plan; assert.equal(isDoubleSided(single.gondolas[0]), false);
+  assert.equal(setGondolaLocked(p, "g1", true).ok, true); assert.equal(setGondolaSides(setGondolaLocked(p, "g1", true).plan, "g1", false).error, "gondola_locked");
+});
+test("sections on side B are added, removed and resized on their own", () => {
+  let p = dp();
+  p = addSectionsToGondola(p, "gd~B", { count: 1, widthIn: 36 }).plan; assert.deepEqual(p.gondolas[0].sectionsB.map((s) => s.widthIn), [48, 48, 36]); assert.equal(p.gondolas[0].sections.length, 2);
+  assert.equal(new Set(p.gondolas[0].sectionsB.map((s) => s.id)).size, 3);
+  p = setSectionWidth(p, "gd~B", 0, 40).plan; assert.equal(p.gondolas[0].sectionsB[0].widthIn, 40); assert.equal(p.gondolas[0].sections[0].widthIn, 48);
+  p = createBlock(p, { name: "X", refs: refs("gd~B", 2) }).plan; assert.equal(removeSectionsFromGondola(p, "gd~B", 1).error, "sections_in_use");
+  assert.equal(removeSectionsFromGondola(p, "gd", 1).ok, true);
+});
+test("a plan saved before sides existed loads and behaves the same (no side B)", () => {
+  const old = { gondolas: [{ id: "g1", x: 0, y: 0, angle: 0, depthIn: 24, heightIn: 66, kind: "gondola", sections: [{ id: "g1-s1", widthIn: 48 }] }], blocks: [], placements: [] };
+  assert.deepEqual(gondolaRuns(old).map((r) => r.id), ["g1"]); assert.equal(gondolaById(old, "g1").depthIn, 24);
 });
 
 console.log(`\n${passed} passed`);
