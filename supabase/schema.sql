@@ -1056,12 +1056,12 @@ end $$;
 drop trigger if exists guard_floor_plan_write on floor_plans;
 create trigger guard_floor_plan_write before insert or update on floor_plans for each row execute function guard_floor_plan_write();
 
--- ---- Floor Planners keep the adjacency rules (one setting; groups, rules and their history) ----------------------------------
--- Admins and Category Managers can already write any setting; this lets a Floor Planner write just this one.
+-- ---- Floor Planners keep the adjacency rules and the fixture library (one setting each; groups, rules, history, fixtures) -------
+-- Admins and Category Managers can already write any setting; this lets a Floor Planner write just these two keys.
 drop policy if exists "Floor planners insert adjacency rules" on app_settings;
 create policy "Floor planners insert adjacency rules" on app_settings for insert to authenticated
-  with check (current_user_role() = 'floor_planner' and key = 'settings:floorplan-adjacency');
+  with check (current_user_role() = 'floor_planner' and key in ('settings:floorplan-adjacency', 'settings:floorplan-fixtures'));
 drop policy if exists "Floor planners update adjacency rules" on app_settings;
 create policy "Floor planners update adjacency rules" on app_settings for update to authenticated
-  using (current_user_role() = 'floor_planner' and key = 'settings:floorplan-adjacency')
-  with check (current_user_role() = 'floor_planner' and key = 'settings:floorplan-adjacency');
+  using (current_user_role() = 'floor_planner' and key in ('settings:floorplan-adjacency', 'settings:floorplan-fixtures'))
+  with check (current_user_role() = 'floor_planner' and key in ('settings:floorplan-adjacency', 'settings:floorplan-fixtures'));

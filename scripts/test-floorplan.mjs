@@ -10,7 +10,7 @@ const { ft, feetLabel, makeGondola, makeBlock, makePlacement, makePath, makeFloo
   effectiveRules, scoreLayout, blockNeighbors, compareNeighbors, GROCERY_STARTER_RULES, GROCERY_STARTER_GROUPS,
   parseLength, parseFixtureLabel, matchLabels, gondolaFromOutline, can, visibleFloorPlans, canEditPlan, canApprovePlan,
   readBlueprint, flatten, parseDxfStructure, cleanText, sectionRects, planBounds, spansFromSections, createBlock, addSectionsToBlock, removeSectionsFromBlock, deleteBlock, addPlacement, movePlacement, updatePlacement,
-  blockStats, selectionTotals, totalsByName, addGondola, moveGondola, updateGondola, setSectionWidth, removeGondola, compactUnderlay, underlayPathData, blueprintFromImport, newFloorPlan, clipToFixtures, resolveStatuses, parsePsaDoors, librarySummaries, sizeOptions, linkPlacements, linkReport, syncPlacementsFromLibrary, doorChecks, resizeNeeds, resizeRequestsAcrossPlans, emptyDoc, starterDoc, normalizeDoc, validateRule, addRule, updateRule, deleteRule, acceptSuggestions, setGroup, deleteGroup, copyRules, rulesToCsv, rulesFromCsv, applyUpload, gondolaBox, gondolaRuns, gondolaById, isDoubleSided, setGondolaSides, addEndCap, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, buildMatrix, matrixCategories, neighboursOfBlock, wantedNeighbours, planToRow, planFromRow, blueprintToRow, blueprintFromRow } = fp;
+  blockStats, selectionTotals, totalsByName, addGondola, moveGondola, updateGondola, setSectionWidth, removeGondola, compactUnderlay, underlayPathData, blueprintFromImport, newFloorPlan, clipToFixtures, resolveStatuses, parsePsaDoors, librarySummaries, sizeOptions, linkPlacements, linkReport, syncPlacementsFromLibrary, doorChecks, resizeNeeds, resizeRequestsAcrossPlans, emptyDoc, starterDoc, normalizeDoc, validateRule, addRule, updateRule, deleteRule, acceptSuggestions, setGroup, deleteGroup, copyRules, rulesToCsv, rulesFromCsv, applyUpload, freeSpans, planFit, firstFit, placePlanogram, unplacePlanogram, emptyFixtureDoc, starterFixtureDoc, validateFixture, addFixture, updateFixture, deleteFixture, acceptFixtureSuggestions, gondolaSpecFromFixture, fixtureFromGondola, fixtureDifferences, applyFixtureToGondola, entryLengthIn, gondolaBox, gondolaRuns, gondolaById, isDoubleSided, setGondolaSides, addEndCap, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, buildMatrix, matrixCategories, neighboursOfBlock, wantedNeighbours, planToRow, planFromRow, blueprintToRow, blueprintFromRow } = fp;
 
 let passed = 0;
 const test = (name, fn) => { try { fn(); passed++; console.log("  ok  " + name); } catch (e) { console.error("FAIL " + name + "\n", e); process.exitCode = 1; } };
@@ -698,6 +698,97 @@ test("sections on side B are added, removed and resized on their own", () => {
 test("a plan saved before sides existed loads and behaves the same (no side B)", () => {
   const old = { gondolas: [{ id: "g1", x: 0, y: 0, angle: 0, depthIn: 24, heightIn: 66, kind: "gondola", sections: [{ id: "g1-s1", widthIn: 48 }] }], blocks: [], placements: [] };
   assert.deepEqual(gondolaRuns(old).map((r) => r.id), ["g1"]); assert.equal(gondolaById(old, "g1").depthIn, 24);
+});
+
+console.log("fixture library");
+const fctx = { by: "u1", now: "2026-12-23T00:00:00Z" };
+const gondolaEntry = { name: "Gondola 4 x 4 ft", kind: "gondola", sectionWidthIn: 48, sections: 4, depthIn: 24, heightIn: 66, doubleSided: true };
+test("an entry needs a name, a real kind, widths, depth and height; names are unique", () => {
+  assert.equal(validateFixture(gondolaEntry, []).ok, true);
+  assert.equal(validateFixture({ ...gondolaEntry, name: " " }, []).error, "name_required"); assert.equal(validateFixture({ ...gondolaEntry, kind: "sofa" }, []).error, "bad_kind");
+  assert.equal(validateFixture({ ...gondolaEntry, sectionWidthIn: 0 }, []).error, "width_required"); assert.equal(validateFixture({ ...gondolaEntry, sections: 0 }, []).error, "sections_required");
+  assert.equal(validateFixture({ ...gondolaEntry, depthIn: 0 }, []).error, "depth_required"); assert.equal(validateFixture({ ...gondolaEntry, heightIn: -1 }, []).error, "height_required");
+  assert.equal(validateFixture(gondolaEntry, [{ id: "x", name: "gondola 4 X 4 FT" }]).error, "name_taken");
+  assert.equal(validateFixture({ ...gondolaEntry, sections: undefined, sectionWidthIn: undefined, sectionWidths: [30, 36, 30] }, []).ok, true);
+});
+test("add, change and delete entries, with a history; the starter set stays marked until accepted", () => {
+  let d = emptyFixtureDoc(); const a = addFixture(d, gondolaEntry, fctx); assert.ok(a.ok); d = a.doc;
+  assert.equal(addFixture(d, gondolaEntry, fctx).error, "name_taken");
+  const u = updateFixture(d, a.fixture.id, { sections: 6 }, fctx); assert.equal(entryLengthIn(u.fixture), 288); d = u.doc;
+  const w = updateFixture(d, a.fixture.id, { sectionWidths: [30, 30, 36] }, fctx); assert.equal(entryLengthIn(w.fixture), 96); assert.equal(w.fixture.sections, undefined);
+  assert.equal(updateFixture(d, "nope", {}, fctx).error, "unknown_fixture");
+  d = deleteFixture(d, a.fixture.id, fctx).doc; assert.equal(d.fixtures.length, 0);
+  assert.deepEqual(d.history.map((h) => h.action), ["delete", "update", "add"]); // newest first
+  const st = starterFixtureDoc(); assert.ok(st.fixtures.length >= 5 && st.fixtures.every((f) => f.suggested && validateFixture(f, []).ok));
+  const acc = acceptFixtureSuggestions(st, fctx); assert.ok(acc.doc.fixtures.every((f) => !f.suggested));
+});
+test("placing an entry makes a gondola with the entry's sections, depth, height, sides and a link back", () => {
+  const e = addFixture(emptyFixtureDoc(), { ...gondolaEntry, name: "Mixed doors", kind: "cooler", sections: undefined, sectionWidthIn: undefined, sectionWidths: [29, 30, 30.5], depthIn: 36, heightIn: 78, doubleSided: false }, fctx).fixture;
+  let p = addGondola(newFloorPlan({ name: "F" }), gondolaSpecFromFixture(e, { x: 100, y: 50, label: "" })).plan; const g = p.gondolas[0];
+  assert.deepEqual(g.sections.map((s) => s.widthIn), [29, 30, 30.5]); assert.deepEqual([g.kind, g.depthIn, g.heightIn, g.fixtureId, g.x, g.y, g.label], ["cooler", 36, 78, e.id, 100, 50, "Mixed doors"]);
+  assert.equal(g.sectionsB, undefined);
+  const d = addFixture(emptyFixtureDoc(), gondolaEntry, fctx).fixture; const two = addGondola(newFloorPlan({ name: "F" }), gondolaSpecFromFixture(d)).plan.gondolas[0];
+  assert.equal(two.sections.length, 4); assert.equal(two.sectionsB.length, 4);
+});
+test("a gondola on the floor can be saved as an entry (equal widths stay a count, unequal ones a list)", () => {
+  let p = addGondola(newFloorPlan({ name: "F" }), { id: "g1", label: "Aisle 7", lengthIn: 192, sectionIn: 48, depthIn: 30, heightIn: 72, doubleSided: true }).plan;
+  const e = fixtureFromGondola(p.gondolas[0]); assert.deepEqual([e.name, e.sections, e.sectionWidthIn, e.depthIn, e.heightIn, e.doubleSided], ["Aisle 7", 4, 48, 30, 72, true]);
+  assert.equal(validateFixture(e, []).ok, true);
+  const odd = fixtureFromGondola({ label: "Odd", sections: [{ widthIn: 69 }, { widthIn: 97.2 }], depthIn: 24, heightIn: 66 }); assert.deepEqual(odd.sectionWidths, [69, 97.2]); assert.equal(odd.doubleSided, false);
+});
+test("a placed gondola shows how it differs from its entry; applying the entry is refused when locked or when blocks would be cut off", () => {
+  const e = addFixture(emptyFixtureDoc(), gondolaEntry, fctx).fixture;
+  let p = addGondola(newFloorPlan({ name: "F" }), gondolaSpecFromFixture(e)).plan; const id = p.gondolas[0].id;
+  assert.deepEqual(fixtureDifferences(p.gondolas[0], e), []);
+  assert.deepEqual(fixtureDifferences(p.gondolas[0], { ...e, heightIn: 72, sections: 5 }).map((d) => d.type), ["sections", "height"]);
+  assert.deepEqual(fixtureDifferences(p.gondolas[0], null), [{ type: "fixture_missing" }]);
+  const bigger = { ...e, sections: 6, heightIn: 72 };
+  const ok = applyFixtureToGondola(p, id, bigger); assert.ok(ok.ok); assert.equal(ok.plan.gondolas[0].sections.length, 6); assert.equal(ok.plan.gondolas[0].sectionsB.length, 6); assert.equal(ok.plan.gondolas[0].heightIn, 72);
+  assert.equal(new Set(ok.plan.gondolas[0].sections.map((s) => s.id)).size, 6);
+  const q = createBlock(p, { name: "Cereal", refs: refs(id, 3) }).plan; const smaller = { ...e, sections: 2 };
+  assert.equal(applyFixtureToGondola(q, id, smaller).error, "sections_in_use");
+  assert.equal(applyFixtureToGondola(setGondolaLocked(p, id, true).plan, id, bigger).error, "gondola_locked");
+  const one = applyFixtureToGondola(p, id, { ...e, doubleSided: false }); assert.equal(one.plan.gondolas[0].sectionsB, undefined);
+  const r = createBlock(p, { name: "Milk", refs: refs(id + "~B", 0) }).plan; assert.equal(applyFixtureToGondola(r, id, { ...e, doubleSided: false }).error, "sections_in_use");
+});
+
+console.log("placing planograms on fixtures");
+const pg = (o = {}) => ({ id: "pg1", name: "Cereal 8ft", category: "Cereal", status: "live", widthIn: 96, sectionWidthsIn: [48, 48], doors: 2, ...o });
+test("free stretches are listed per side", () => {
+  let p = dp(); p = createBlock(p, { name: "X", refs: refs("gd", 0) }).plan;
+  assert.deepEqual(freeSpans(p).map((f) => [f.runId, f.from, f.to, f.widthIn]), [["gd", 1, 1, 48], ["gd~B", 0, 1, 96]]);
+});
+test("a planogram covers just enough free sections; the block is named after its category and the planogram sits on it", () => {
+  const p = dp(); const r = placePlanogram(p, pg(), { runId: "gd" }); assert.ok(r.ok);
+  assert.deepEqual(r.block.spans, [{ gondolaId: "gd", from: 0, to: 1 }]); assert.equal(r.block.name, "Cereal");
+  assert.deepEqual([r.placement.planogramId, r.placement.widthIn, r.placement.blockId], ["pg1", 96, r.block.id]);
+  const six = placePlanogram(dp(), pg({ widthIn: 60, sectionWidthsIn: [60], doors: 1 }), { runId: "gd~B" }); assert.deepEqual(six.block.spans, [{ gondolaId: "gd~B", from: 0, to: 1 }]); assert.equal(six.fit.overIn, 36); // 60 in needs two 48 in sections
+  const link = linkReport(r.plan, [{ id: "pg1", name: "Cereal 8ft", category: "Cereal", status: "live", sections: [{ width: 48 }, { width: 48 }] }], { today: "2026-12-23" });
+  assert.deepEqual(link.links[0].issues, []); // linked, same width, matching cuts
+});
+test("it starts at the first free stretch that is big enough, or at the section you pick", () => {
+  let p = dp(); p = createBlock(p, { name: "A", refs: refs("gd", 0) }).plan; // gd has one free section left: 48 in
+  assert.equal(firstFit(p, "gd", pg()), null); assert.equal(placePlanogram(p, pg(), { runId: "gd" }).error, "not_enough_space");
+  assert.equal(firstFit(p, "gd~B", pg()).startIdx, 0);
+  const r = placePlanogram(p, pg({ widthIn: 48, sectionWidthsIn: [48], doors: 1 }), { runId: "gd", startIdx: 1 }); assert.ok(r.ok); assert.deepEqual(r.block.spans, [{ gondolaId: "gd", from: 1, to: 1 }]);
+  assert.equal(planFit(p, "gd~B", 1, pg()).enough, false); assert.equal(planFit(p, "gd~B", 1, pg()).shortIn, 48);
+  const taken = placePlanogram(p, pg({ widthIn: 48, sectionWidthsIn: [48], doors: 1 }), { runId: "gd", startIdx: 0 }); assert.equal(taken.error, "not_enough_space");
+});
+test("on a cooler one door is used for each planogram section", () => {
+  let p = addGondola(newFloorPlan({ name: "C" }), { id: "c1", label: "Beer", kind: "cooler", sections: [30, 30, 30, 30, 30, 30], depthIn: 36 }).plan;
+  const beer = pg({ id: "beer", name: "Beer 6 door", category: "Beer", widthIn: 180, sectionWidthsIn: [30, 30, 30, 30, 30, 30], doors: 6 });
+  const r = placePlanogram(p, beer, { runId: "c1" }); assert.deepEqual([r.block.spans[0].from, r.block.spans[0].to], [0, 5]);
+  const four = placePlanogram(p, pg({ id: "w", widthIn: 120, sectionWidthsIn: [30, 30, 30, 30], doors: 4 }), { runId: "c1" }); assert.deepEqual(four.block.spans, [{ gondolaId: "c1", from: 0, to: 3 }]);
+  assert.equal(placePlanogram(r.plan, four.placement && pg({ id: "w2", widthIn: 60, sectionWidthsIn: [30, 30], doors: 2 }), { runId: "c1" }).error, "not_enough_space");
+});
+test("taking a planogram off removes the block made for it, but keeps a block that holds other planograms", () => {
+  const r = placePlanogram(dp(), pg(), { runId: "gd" }); const gone = unplacePlanogram(r.plan, r.placement.id);
+  assert.deepEqual([gone.removedBlock, gone.plan.blocks.length, gone.plan.placements.length], [true, 0, 0]); assert.equal(freeSpans(gone.plan).length, 2);
+  const two = addPlacement(r.plan, { blockId: r.block.id, planogramId: "pg2", name: "Granola", widthIn: 48 }).plan;
+  const one = unplacePlanogram(two, r.placement.id); assert.deepEqual([one.removedBlock, one.plan.blocks.length, one.plan.placements.length], [false, 1, 1]);
+  let by = createBlock(dp(), { name: "By hand", refs: refs("gd", 0) }).plan; by = addPlacement(by, { blockId: by.blocks[0].id, name: "x", widthIn: 48 }).plan;
+  assert.equal(unplacePlanogram(by, by.placements[0].id).removedBlock, false); // a block made by hand stays
+  assert.equal(unplacePlanogram(by, "nope").error, "unknown_placement");
 });
 
 console.log(`\n${passed} passed`);

@@ -109,11 +109,15 @@ select t_denied('category manager cannot write a blueprint', $$insert into bluep
 select t_as('00000000-0000-0000-0000-00000000fa01');
 select t_ok('floor planner saves the adjacency rules', $$insert into app_settings (key, value) values ('settings:floorplan-adjacency', '{"rules":[]}')$$);
 select t_ok('floor planner changes them', $$update app_settings set value = '{"rules":[1]}' where key = 'settings:floorplan-adjacency'$$);
+select t_ok('floor planner saves the fixture library', $$insert into app_settings (key, value) values ('settings:floorplan-fixtures', '{"fixtures":[]}')$$);
+select t_ok('floor planner changes the fixture library', $$update app_settings set value = '{"fixtures":[1]}' where key = 'settings:floorplan-fixtures'$$);
 select t_denied('floor planner cannot write another setting', $$insert into app_settings (key, value) values ('settings:other', '{}')$$);
 select t_zero('floor planner cannot change the floor plan settings', $$update app_settings set value = '{"pendingLeadDays": 1}' where key = 'settings:floorplan'$$);
 select t_as('00000000-0000-0000-0000-00000000fa02');
 select t_zero('store design team cannot write the rules', $$update app_settings set value = '{}' where key = 'settings:floorplan-adjacency'$$);
+select t_zero('store design team cannot change the fixture library', $$update app_settings set value = '{}' where key = 'settings:floorplan-fixtures'$$);
 select t_as('00000000-0000-0000-0000-00000000fa05');
+select t_zero('a store user cannot change the fixture library', $$update app_settings set value = '{}' where key = 'settings:floorplan-fixtures'$$);
 select t_expect('a store user can read them', $$select 1 from app_settings where key = 'settings:floorplan-adjacency'$$, 1);
 select t_zero('a store user cannot change them', $$update app_settings set value = '{}' where key = 'settings:floorplan-adjacency'$$);
 select t_as('00000000-0000-0000-0000-00000000fa03');

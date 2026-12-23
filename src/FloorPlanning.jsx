@@ -5,11 +5,12 @@ import { Plus, Trash2, ArrowLeft, Save, Upload, AlertTriangle, RefreshCw, Check,
 import {
   can, canEditPlan, canApprovePlan, resolveStatuses, feetLabel, GONDOLA_KINDS, BLOCK_LEVELS, ROLE_TAGS, gondolaLengthIn, gondolaById, blockById,
   linkReport, sizeOptions, syncPlacementsFromLibrary, replacePlacementPlanogram, readBlueprint, parseFixtureLabel, blueprintFromImport, newFloorPlan, underlayPathData, sectionRects, gondolaBox, planBounds, secKey, sectionOwners, sectionsFromSpans,
-  createBlock, addSectionsToBlock, removeSectionsFromBlock, updateBlock, deleteBlock, addPlacement, removePlacement, updatePlacement, movePlacement,
-  gondolaRuns, isDoubleSided, runParentId, setGondolaSides, addEndCap, blockStats, selectionTotals, effectiveRules, starterDoc, normalizeDoc, neighboursOfBlock, wantedNeighbours, totalsByName, addGondola, removeGondola, updateGondola, setSectionWidth, moveGondola, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, validateFloorPlan, scoreLayout, GROCERY_STARTER_RULES, GROCERY_STARTER_GROUPS,
+  createBlock, addSectionsToBlock, removeSectionsFromBlock, updateBlock, deleteBlock, addPlacement, removePlacement, unplacePlanogram, freeSpans, planFit, firstFit, placePlanogram, updatePlacement, movePlacement,
+  starterFixtureDoc, addFixture, gondolaSpecFromFixture, fixtureFromGondola, fixtureDifferences, applyFixtureToGondola, entrySectionWidths, entryLengthIn, gondolaRuns, isDoubleSided, runParentId, setGondolaSides, addEndCap, blockStats, selectionTotals, effectiveRules, starterDoc, normalizeDoc, neighboursOfBlock, wantedNeighbours, totalsByName, addGondola, removeGondola, updateGondola, setSectionWidth, moveGondola, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, validateFloorPlan, scoreLayout, GROCERY_STARTER_RULES, GROCERY_STARTER_GROUPS,
 } from "./lib/floorplan/index.js";
 import AdjacencyRules from "./AdjacencyRules.jsx";
-import { loadAdjacency, loadFloorPlanList, loadFloorPlan, saveFloorPlan, setFloorPlanStatus, deleteFloorPlan, loadBlueprintList, loadBlueprint, saveBlueprint } from "./lib/db.js";
+import FixtureLibrary from "./FixtureLibrary.jsx";
+import { loadAdjacency, loadFixtureLibrary, saveFixtureLibrary, loadFloorPlanList, loadFloorPlan, saveFloorPlan, setFloorPlanStatus, deleteFloorPlan, loadBlueprintList, loadBlueprint, saveBlueprint } from "./lib/db.js";
 
 const inputCls = "w-full border border-slate-300 rounded px-2 py-1.5 text-sm bg-white focus:outline-none focus:ring-1 focus:ring-amber-400";
 const labelCls = "block text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-1";
@@ -29,7 +30,7 @@ const fmtFt = (inches) => `${Math.round((inches / 12) * 10) / 10} ft`;
 const todayISO = () => new Date().toISOString().slice(0, 10);
 const ERRORS = {
   name_required: "Give the block a name.", no_sections: "Pick some sections first.", sections_taken: "Some of those sections already belong to another block.", bad_level: "Choose category or department.",
-  gondola_locked: "That gondola is locked. Unlock it first to move, turn or resize it.", sections_in_use: "A category block still covers those sections. Take them off the block first.", keep_one_section: "A gondola keeps at least one section.", unknown_gondola: "That gondola no longer exists.",
+  gondola_locked: "That gondola is locked. Unlock it first to move, turn or resize it.", sections_in_use: "A category block still covers those sections. Take them off the block first.", keep_one_section: "A gondola keeps at least one section.", unknown_gondola: "That gondola no longer exists.", not_enough_space: "There isn't enough free space there for that planogram. Pick a side with more free sections, or free some up.", unknown_placement: "That planogram is no longer on the plan.", name_taken: "Another fixture already has that name.",
   width_required: "Enter a width greater than zero.", length_required: "Enter a length greater than zero.", unknown_block: "That block no longer exists.",
 };
 
@@ -417,7 +418,7 @@ function NewPlanFlow({ stores, blueprints, onCreate, onCancel }) {
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------
-function PlanList({ rows, stores, user, onOpen, onNew, onDelete, loading, error, onReload, onRules }) {
+function PlanList({ rows, stores, user, onOpen, onNew, onDelete, loading, error, onReload, onRules, onFixtures }) {
   const storeName = (id) => (id ? (stores.find((s) => s.id === id)?.name || id) : "Template");
   const resolved = useMemo(() => resolveStatuses(rows, todayISO()), [rows]);
   const [filter, setFilter] = useState("");
@@ -429,6 +430,7 @@ function PlanList({ rows, stores, user, onOpen, onNew, onDelete, loading, error,
         <input className={inputCls + " !w-56"} placeholder="Search plans or stores" value={filter} onChange={(e) => setFilter(e.target.value)} />
         <button className={btnCls} onClick={onReload}><RefreshCw size={12} /> Refresh</button>
         <button className={btnCls} onClick={onRules}>Adjacency rules</button>
+        <button className={btnCls} onClick={onFixtures}>Fixture library</button>
         {can(user.role, "floorplan.edit") && <button className={btnPrimary + " ml-auto"} onClick={onNew}><Plus size={12} /> New floor plan</button>}
       </div>
       {error && <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">Couldn't load floor plans: {error}. If this is the first time, run the latest <code>supabase/schema.sql</code> in the Supabase SQL editor.</div>}
@@ -455,7 +457,7 @@ function PlanList({ rows, stores, user, onOpen, onNew, onDelete, loading, error,
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------
-function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, onBack, onSaved }) {
+function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fixDoc, onFixturesChanged, onBack, onSaved }) {
   const [plan, setPlanRaw] = useState(initial);
   const [past, setPast] = useState([]);
   const [future, setFuture] = useState([]);
@@ -555,6 +557,13 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, on
 
   // adjacency check against the grocery starter suggestions
   const store = useMemo(() => stores.find((s) => s.id === plan.storeId) || null, [stores, plan.storeId]);
+  const fixtureList = useMemo(() => (fixDoc || starterFixtureDoc()).fixtures, [fixDoc]);
+  const saveAsFixture = async (entry) => {
+    const r = addFixture(fixDoc || starterFixtureDoc(), entry, { by: user.id });
+    if (!r.ok) { setMsg({ kind: "err", text: r.error === "name_taken" ? "A library fixture already has that name." : "That fixture can't be saved." }); return; }
+    try { await saveFixtureLibrary(r.doc); onFixturesChanged?.(r.doc); setMsg({ kind: "ok", text: `Saved "${r.fixture.name}" to the fixture library.` }); }
+    catch (e) { setMsg({ kind: "err", text: e.message || String(e) }); }
+  };
   const adjDocUse = adjDoc || starterDoc();
   const adjRules = useMemo(() => effectiveRules(adjDocUse.rules, { banner: store?.retailer, format: store?.format, storeId: plan.storeId }), [adjDocUse, store, plan.storeId]);
   const adjacency = useMemo(() => (showAdj ? scoreLayout(plan, adjRules, { groups: adjDocUse.groups }) : null), [showAdj, plan, adjRules, adjDocUse]);
@@ -600,6 +609,7 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, on
         </div>
 
         <div className="space-y-3 no-print">
+          {canEdit && <PlanogramPlacer plan={plan} library={link.library} pickedRefs={pickedRefs} apply={apply} onPlaced={(id) => { setActiveId(id); setSelected([id]); setPicked(new Set()); }} />}
           {canEdit && (
             <div className="bg-white border border-slate-200 rounded-lg p-3">
               <h4 className="font-bold text-slate-800 text-sm mb-1">New category block</h4>
@@ -680,7 +690,7 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, on
             )}
           </div>
 
-          {canEdit && <GondolaPanel plan={plan} apply={apply} />}
+          {canEdit && <GondolaPanel plan={plan} apply={apply} fixtures={fixtureList} fixtureSaved={!!fixDoc} onSaveFixture={saveAsFixture} />}
         </div>
       </div>
     </div>
@@ -713,6 +723,49 @@ const STATUS_CLS = { live: "bg-emerald-50 text-emerald-700 border-emerald-300", 
 function PlanogramBadge({ l }) {
   if (!l || !l.library) return null;
   return <span className={`ml-1.5 text-[10px] px-1 py-px rounded border ${STATUS_CLS[l.library.status] || ""}`} title={l.library.eventDate ? `Event ${l.library.eventDate}` : "No event date"}>{l.library.status}{l.library.eventDate ? ` · ${l.library.eventDate}` : ""}</span>;
+}
+
+// Put a planogram from the library straight onto a fixture: pick a side (or click the section to start at), pick the planogram.
+// The category block and the placement are made together, sized to the planogram.
+function PlanogramPlacer({ plan, library, pickedRefs, apply, onPlaced }) {
+  const [runId, setRunId] = useState("");
+  const [q, setQ] = useState("");
+  const spans = useMemo(() => freeSpans(plan), [plan]);
+  const runsWithSpace = useMemo(() => { const m = new Map(); for (const sp of spans) { const cur = m.get(sp.runId) || { runId: sp.runId, label: sp.label, side: sp.side, widthIn: 0, count: 0 }; cur.widthIn += sp.widthIn; cur.count += sp.count; m.set(sp.runId, cur); } return [...m.values()]; }, [spans]);
+  const start = useMemo(() => { const r = [...pickedRefs].sort((a, b) => a.idx - b.idx)[0]; return r || null; }, [pickedRefs]);
+  const target = start ? start.gondolaId : (runsWithSpace.find((r) => r.runId === runId) ? runId : runsWithSpace[0]?.runId || "");
+  const tg = target ? gondolaById(plan, target) : null;
+  const rows = useMemo(() => {
+    const ql = q.toLowerCase().trim();
+    return (library || []).filter((p) => p.status !== "historical" && (!ql || `${p.name} ${p.category}`.toLowerCase().includes(ql))).slice(0, 40).map((p) => {
+      if (!target) return { p, fit: null };
+      if (start) { const f = planFit(plan, target, start.idx, p); return { p, fit: f.enough ? { ok: true, startIdx: start.idx, note: `fits from section ${start.idx + 1}` } : { ok: false, note: `needs ${fmtFt(f.shortIn)} more from section ${start.idx + 1}` } }; }
+      const f = firstFit(plan, target, p); return { p, fit: f ? { ok: true, startIdx: f.startIdx, note: `fits from section ${f.startIdx + 1}` } : { ok: false, note: "no free stretch big enough" } };
+    });
+  }, [library, q, target, start, plan]);
+  return (
+    <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-2">
+      <h4 className="font-bold text-slate-800 text-sm">Place a planogram on a fixture</h4>
+      {!runsWithSpace.length ? <p className="text-xs text-slate-500">Every section is already on a block. Free some up, or add a gondola, to place more planograms.</p> : (
+        <>
+          {start
+            ? <p className="text-xs text-slate-700">Starting at the section you picked: <b>{tg?.label || "Gondola"}{tg?.side ? ` side ${tg.side}` : ""}, section {start.idx + 1}</b>. Clear your picks to choose a side instead.</p>
+            : <div><label className={labelCls}>Side to place it on</label><select className={inputCls} value={target} onChange={(e) => setRunId(e.target.value)}>{runsWithSpace.map((r) => <option key={r.runId} value={r.runId}>{r.label}{r.side ? ` · side ${r.side}` : ""} · {fmtFt(r.widthIn)} free in {r.count} section{r.count === 1 ? "" : "s"}</option>)}</select></div>}
+          <input className={inputCls} placeholder="Search planograms by name or category" value={q} onChange={(e) => setQ(e.target.value)} />
+          <div className="max-h-56 overflow-auto divide-y divide-slate-100">
+            {rows.map(({ p, fit }) => (
+              <div key={p.id} className="flex items-center gap-2 py-1 text-xs">
+                <div className="flex-1 min-w-0"><div className="font-semibold text-slate-800 truncate">{p.name}</div>
+                  <div className="text-slate-500 truncate">{p.category || "no category"} · {fmtFt(p.widthIn)}{p.doors > 1 ? ` · ${p.doors} sections` : ""} · {p.status}{fit && <span className={fit.ok ? " text-green-700" : " text-amber-700"}> · {fit.note}</span>}</div></div>
+                <button className={btnCls + " !py-0.5"} disabled={!fit || !fit.ok} onClick={() => { const r = placePlanogram(plan, p, { runId: target, startIdx: fit.startIdx }); if (apply(r)) onPlaced?.(r.block.id); }}>Place</button>
+              </div>))}
+            {!rows.length && <div className="text-xs text-slate-400 py-2">{(library || []).length ? "No planogram matches." : "No planograms are available to you yet."}</div>}
+          </div>
+          <p className="text-[10px] text-slate-400">The block takes just enough free sections to hold the planogram (a cooler takes one door per planogram section) and is named after its category.</p>
+        </>
+      )}
+    </div>
+  );
 }
 
 // Floor plan against the planogram library: which planograms are linked, what changed, and what needs resizing (the list that feeds reset drafting).
@@ -803,7 +856,7 @@ function BlockDetail({ adjRules = [], adjGroups = {}, plan, block, stat, planogr
           <div key={p.id} className="flex items-center gap-1.5 text-xs py-0.5">
             <span className="flex-1 truncate">{p.name || "Planogram"}{p.exists === false && <span className="ml-1 text-amber-700">to be drafted</span>}<PlanogramBadge l={linkByPl[p.id]} /></span>
             <input type="number" step="0.5" className={inputCls + " !w-16 !py-0.5 !text-xs"} value={Math.round((p.widthIn / 12) * 100) / 100} disabled={!canEdit} onChange={(e) => apply(updatePlacement(plan, p.id, { widthIn: Number(e.target.value) * 12 }))} /> <span className="text-slate-400">ft</span>
-            {canEdit && <><button disabled={i === 0} className="text-slate-400 hover:text-slate-700 disabled:opacity-30" onClick={() => apply(movePlacement(plan, p.id, -1))}><ChevronUp size={13} /></button><button disabled={i === pls.length - 1} className="text-slate-400 hover:text-slate-700 disabled:opacity-30" onClick={() => apply(movePlacement(plan, p.id, 1))}><ChevronDown size={13} /></button><button className="text-slate-400 hover:text-red-600" onClick={() => apply(removePlacement(plan, p.id))}><X size={13} /></button></>}
+            {canEdit && <><button disabled={i === 0} className="text-slate-400 hover:text-slate-700 disabled:opacity-30" onClick={() => apply(movePlacement(plan, p.id, -1))}><ChevronUp size={13} /></button><button disabled={i === pls.length - 1} className="text-slate-400 hover:text-slate-700 disabled:opacity-30" onClick={() => apply(movePlacement(plan, p.id, 1))}><ChevronDown size={13} /></button><button className="text-slate-400 hover:text-red-600" onClick={() => apply(unplacePlanogram(plan, p.id))}><X size={13} /></button></>}
           </div>
         ))}
         {!pls.length && <div className="text-xs text-slate-400">None yet.</div>}
@@ -841,7 +894,8 @@ function BlockDetail({ adjRules = [], adjGroups = {}, plan, block, stat, planogr
   );
 }
 
-function GondolaPanel({ plan, apply }) {
+function GondolaPanel({ plan, apply, fixtures = [], fixtureSaved = false, onSaveFixture }) {
+  const [fixId, setFixId] = useState("");
   const [open, setOpen] = useState((plan.gondolas || []).length === 0);
   const [f, setF] = useState({ label: "", kind: "gondola", ft: "", sectionFt: "4", x: "", y: "", angle: "0", double: false });
   const [expanded, setExpanded] = useState(null);
@@ -864,7 +918,10 @@ function GondolaPanel({ plan, apply }) {
                       <button className={btnCls + " !py-0.5"} title="Add an end cap across the far end" onClick={() => apply(addEndCap(plan, g.id, { end: "far" }))}><Plus size={11} /> End cap</button>
                       <button className={btnCls + " !py-0.5"} disabled={g.locked} title="Add a section at the far end of side A" onClick={() => apply(addSectionsToGondola(plan, g.id, { count: 1, widthIn: g.sections[g.sections.length - 1]?.widthIn || 48 }))}><Plus size={11} /> Section</button>
                       <button className={btnCls + " !py-0.5"} disabled={g.locked || g.sections.length < 2} title="Remove the last section" onClick={() => apply(removeSectionsFromGondola(plan, g.id, 1))}><Trash2 size={11} /> Section</button>
+                      <button className={btnCls + " !py-0.5"} title="Save this gondola's type, sections, depth, height and sides as a library fixture" onClick={() => { const name = window.prompt("Name for the library fixture", g.label || "Fixture"); if (name) onSaveFixture?.(fixtureFromGondola(g, name)); }}>Save as fixture</button>
                       {g.locked && <span className="text-[10px] text-amber-700">Locked: position, direction and size are fixed.</span>}
+                      {g.fixtureId && (() => { const e = fixtures.find((x) => x.id === g.fixtureId); const d = fixtureDifferences(g, e); return !d.length ? <span className="text-[10px] text-slate-400">From library: {e.name}</span> : d[0].type === "fixture_missing" ? <span className="text-[10px] text-amber-700">Its library fixture was removed.</span> : (
+                        <span className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">Differs from library "{e.name}" ({d.map((x) => ({ sections: "sections", depth: "depth", height: "height", kind: "type", sides: "sides" }[x.type])).join(", ")}) <button className="underline ml-1 disabled:opacity-40" disabled={g.locked} onClick={() => apply(applyFixtureToGondola(plan, g.id, e))}>Update from library</button></span>); })()}
                     </div>
                     <div className="grid grid-cols-2 gap-1.5">
                       <input className={inputCls + " !py-0.5 !text-xs col-span-2"} value={g.label} placeholder="Name" onChange={(e) => apply(updateGondola(plan, g.id, { label: e.target.value }))} />
@@ -888,6 +945,14 @@ function GondolaPanel({ plan, apply }) {
               </div>
             ))}
           </div>
+          <div className="border-t border-slate-100 pt-2 space-y-1.5">
+            <label className={labelCls}>Add from the fixture library{!fixtureSaved && <span className="normal-case font-normal text-amber-700"> (suggested fixtures until you save your own)</span>}</label>
+            <div className="flex gap-1.5">
+              <select className={inputCls} value={fixId} onChange={(e) => setFixId(e.target.value)}><option value="">Choose a fixture…</option>{fixtures.map((x) => <option key={x.id} value={x.id}>{x.name} · {feetLabel(entryLengthIn(x))}</option>)}</select>
+              <button className={btnCls} disabled={!fixId} onClick={() => { const e = fixtures.find((x) => x.id === fixId); if (!e) return; const p = freeSpot(); if (apply(addGondola(plan, gondolaSpecFromFixture(e, { x: p.x, y: p.y, label: f.label })))) setFixId(""); }}><Plus size={12} /> Place</button>
+            </div>
+            <p className="text-[10px] text-slate-400">Placed in free space below the drawing; move it with Move gondolas or type its position. Manage the library from the Floor Planning list.</p>
+          </div>
           <div className="border-t border-slate-100 pt-2 grid grid-cols-2 gap-2">
             <input className={inputCls + " col-span-2"} placeholder="Name (e.g. Aisle 4)" value={f.label} onChange={(e) => setF({ ...f, label: e.target.value })} />
             <select className={inputCls} value={f.kind} onChange={(e) => setF({ ...f, kind: e.target.value })}>{GONDOLA_KINDS.map((k) => <option key={k.id} value={k.id}>{KIND_LABEL[k.id] || k.label}</option>)}</select>
@@ -907,6 +972,7 @@ function GondolaPanel({ plan, apply }) {
 export default function FloorPlanningModule({ role, userId, stores = [], planograms = [] }) {
   const user = useMemo(() => ({ role, id: userId }), [role, userId]);
   const [view, setView] = useState("list"); // list | new | editor | rules
+  const [fixDoc, setFixDoc] = useState(null); // saved fixture library (null: none saved yet, starter fixtures are offered)
   const [adjDoc, setAdjDoc] = useState(null); // saved adjacency rules (null: none saved yet, starter suggestions apply)
   const [rows, setRows] = useState([]);
   const [blueprints, setBlueprints] = useState([]);
@@ -921,7 +987,7 @@ export default function FloorPlanningModule({ role, userId, stores = [], planogr
     setRows(a.rows); setBlueprints(b.rows); setError(a.ok ? "" : a.error || "unknown error"); setLoading(false);
   }, []);
   useEffect(() => { reload(); }, [reload]);
-  useEffect(() => { loadAdjacency().then(setAdjDoc).catch(() => {}); }, []);
+  useEffect(() => { loadAdjacency().then(setAdjDoc).catch(() => {}); loadFixtureLibrary().then(setFixDoc).catch(() => {}); }, []);
 
   const open = async (id) => {
     setOpenErr("");
@@ -946,10 +1012,11 @@ export default function FloorPlanningModule({ role, userId, stores = [], planogr
   return (
     <div>
       {openErr && <div className="mb-3 text-xs text-red-700 bg-red-50 border border-red-200 rounded p-2">{openErr}</div>}
-      {view === "list" && <PlanList rows={rows} stores={stores} user={user} loading={loading} error={error} onReload={reload} onOpen={open} onNew={() => setView("new")} onDelete={del} onRules={() => setView("rules")} />}
+      {view === "list" && <PlanList rows={rows} stores={stores} user={user} loading={loading} error={error} onReload={reload} onOpen={open} onNew={() => setView("new")} onDelete={del} onRules={() => setView("rules")} onFixtures={() => setView("fixtures")} />}
+      {view === "fixtures" && <FixtureLibrary role={role} userId={userId} onBack={() => setView("list")} onChanged={setFixDoc} />}
       {view === "rules" && <AdjacencyRules role={role} userId={userId} stores={stores} onBack={() => setView("list")} onChanged={setAdjDoc} />}
       {view === "new" && <NewPlanFlow stores={stores} blueprints={blueprints} onCreate={create} onCancel={() => setView("list")} />}
-      {view === "editor" && opened && <Editor key={opened.plan.id} initial={opened.plan} isNew={opened.isNew} underlay={opened.underlay} user={user} stores={stores} planograms={planograms} adjDoc={adjDoc} onBack={() => { setView("list"); setOpened(null); reload(); }} onSaved={() => reload()} />}
+      {view === "editor" && opened && <Editor key={opened.plan.id} initial={opened.plan} isNew={opened.isNew} underlay={opened.underlay} user={user} stores={stores} planograms={planograms} adjDoc={adjDoc} fixDoc={fixDoc} onFixturesChanged={setFixDoc} onBack={() => { setView("list"); setOpened(null); reload(); }} onSaved={() => reload()} />}
     </div>
   );
 }

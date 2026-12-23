@@ -186,6 +186,7 @@ export function addGondola(plan, spec) {
   const lengthIn = Number(spec.lengthIn);
   if (!(lengthIn > 0) && !Array.isArray(spec.sections)) return { ok: false, error: "length_required", plan };
   const g = makeGondola({ id: spec.id || uid("g"), label: spec.label || "", kind: spec.kind || "gondola", lengthIn, sections: spec.sections, sectionIn: Number(spec.sectionIn) > 0 ? Number(spec.sectionIn) : undefined, heightIn: spec.heightIn, depthIn: spec.depthIn || 24, x: spec.x || 0, y: spec.y || 0, angle: spec.angle === 90 ? 90 : 0, doubleSided: !!spec.doubleSided });
+  if (spec.fixtureId) g.fixtureId = spec.fixtureId;
   return { ok: true, gondola: g, plan: { ...plan, gondolas: [...(plan.gondolas || []), g] } };
 }
 // A locked gondola keeps its position, direction and size until someone unlocks it. Everything that comes from a blueprint starts locked,

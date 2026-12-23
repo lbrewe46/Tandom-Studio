@@ -1,5 +1,6 @@
 import { supabase, supabaseConfigured } from "./supabaseClient.js";
 import { ADJ_KEY, normalizeDoc } from "./floorplan/rules.js";
+import { FIXTURE_KEY, normalizeFixtureDoc } from "./floorplan/fixtures.js";
 import { planToRow, planFromRow, planSummaryFromRow, planListColumns, blueprintToRow, blueprintFromRow } from "./floorplan/records.js";
 
 export { supabase, supabaseConfigured };
@@ -469,6 +470,17 @@ export async function loadAdjacency() {
   const v = await safeGet(ADJ_KEY);
   if (v == null) return null;
   try { const o = typeof v === "string" ? JSON.parse(v) : v; return o && typeof o === "object" ? normalizeDoc(o) : null; } catch (e) { return null; }
+}
+// The fixture library is one setting. null = nobody has saved one yet (the starter fixtures are offered).
+export async function loadFixtureLibrary() {
+  const v = await safeGet(FIXTURE_KEY);
+  if (v == null) return null;
+  try { const o = typeof v === "string" ? JSON.parse(v) : v; return o && typeof o === "object" ? normalizeFixtureDoc(o) : null; } catch (e) { return null; }
+}
+export async function saveFixtureLibrary(doc) {
+  const ok = await safeSet(FIXTURE_KEY, doc);
+  if (!ok) throw new Error("The fixture library wasn't saved (does your role allow it?).");
+  return true;
 }
 export async function saveAdjacency(doc) {
   const ok = await safeSet(ADJ_KEY, doc);
