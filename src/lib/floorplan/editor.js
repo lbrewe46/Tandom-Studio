@@ -282,6 +282,41 @@ export function addEndCap(plan, gondolaId, { end = "far", widthIn = 48, depthIn 
   else { y = centreY - (gb.y1 - gb.y0) / 2; x = end === "far" ? b.x1 : b.x0 - (gb.x1 - gb.x0); }
   return { ok: true, gondola: { ...g, x, y }, plan: { ...plan, gondolas: [...plan.gondolas, { ...g, x, y }] } };
 }
+// Make copies of a gondola in a row, one after another, with a gap between them: for laying out a store from scratch.
+// direction is right, left, up or down on the plan. Copies keep type, sections (both sides), depth, height, direction and library link;
+// they start unlocked, with no category blocks or planograms. Refused as a whole when a copy would land on another fixture.
+export function replicateGondola(plan, gondolaId, { copies = 1, direction = "right", gapIn = 48, label } = {}) {
+  const cur = gOf(plan, gondolaId); if (!cur) return { ok: false, error: "unknown_gondola", plan };
+  const n = Math.floor(Number(copies));
+  if (!(n >= 1) || n > 50) return { ok: false, error: "bad_copies", plan };
+  const gap = Number(gapIn); if (!(gap >= 0)) return { ok: false, error: "bad_gap", plan };
+  const b = gondolaBox(cur); const w = b.x1 - b.x0, h = b.y1 - b.y0;
+  const horizontal = direction === "right" || direction === "left";
+  if (!horizontal && direction !== "up" && direction !== "down") return { ok: false, error: "bad_direction", plan };
+  const sign = direction === "right" || direction === "up" ? 1 : -1;
+  const step = (horizontal ? w : h) + gap;
+  const base = String(label ?? cur.label ?? "").replace(/\s+\d+$/, "").trim();
+  const taken = new Set((plan.gondolas || []).map((g) => g.label));
+  let num = 2; const made = [];
+  for (let i = 1; i <= n; i++) {
+    const id = uid("g");
+    const sec = (list, suffix) => list.map((q, k) => ({ id: `${id}${suffix}${k + 1}`, widthIn: q.widthIn, ...(q.shelfCount != null ? { shelfCount: q.shelfCount } : {}) }));
+    let name = "";
+    if (base) { while (taken.has(`${base} ${num}`)) num++; name = `${base} ${num}`; taken.add(name); num++; }
+    const g = { ...cur, id, label: name, locked: undefined, sections: sec(cur.sections, "-s"), x: cur.x + (horizontal ? sign * step * i : 0), y: cur.y + (horizontal ? 0 : sign * step * i) };
+    delete g.locked;
+    if (cur.sectionsB) g.sectionsB = sec(cur.sectionsB, "-b"); else delete g.sectionsB;
+    made.push(g);
+  }
+  for (const g of made) {
+    const gb = gondolaBox(g);
+    for (const o of plan.gondolas || []) {
+      const ob = gondolaBox(o);
+      if (gb.x0 < ob.x1 - 0.01 && gb.x1 > ob.x0 + 0.01 && gb.y0 < ob.y1 - 0.01 && gb.y1 > ob.y0 + 0.01) return { ok: false, error: "copy_overlaps", plan, with: o.label || o.id };
+    }
+  }
+  return { ok: true, gondolas: made, plan: { ...plan, gondolas: [...plan.gondolas, ...made] } };
+}
 export function removeGondola(plan, gondolaId) {
   if (gOf(plan, gondolaId)?.locked) return lockedFail(plan);
   return { ok: true, plan: { ...plan, gondolas: plan.gondolas.filter((g) => g.id !== gondolaId), blocks: (plan.blocks || []).map((b) => ({ ...b, spans: b.spans.filter((s) => runParentId(s.gondolaId) !== gondolaId) })).filter((b) => b.spans.length), placements: (plan.placements || []).filter((p) => (plan.blocks || []).some((b) => b.id === p.blockId && b.spans.some((s) => runParentId(s.gondolaId) !== gondolaId))) } };

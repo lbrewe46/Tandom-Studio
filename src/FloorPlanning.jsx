@@ -1,12 +1,12 @@
 // Floor Planning: import the store design team's blueprint (DXF), build category blocks on its sections, place planograms on the blocks.
 // The rules (geometry, allocation, adjacency, access) live in src/lib/floorplan and are tested there; this file is the screens.
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
-import { Plus, Trash2, ArrowLeft, Save, Upload, AlertTriangle, RefreshCw, Check, ZoomIn, ZoomOut, Maximize2, Undo2, Redo2, Printer, X, ChevronDown, ChevronUp, Crosshair, TrendingUp, Download, Lock, Unlock, RotateCw, Move } from "lucide-react";
+import { Plus, Trash2, ArrowLeft, Save, Upload, AlertTriangle, RefreshCw, Check, ZoomIn, ZoomOut, Maximize2, Undo2, Redo2, Printer, X, ChevronDown, ChevronUp, Crosshair, TrendingUp, Download, Lock, Unlock, RotateCw, Move, Copy } from "lucide-react";
 import {
   can, canEditPlan, canApprovePlan, resolveStatuses, feetLabel, GONDOLA_KINDS, BLOCK_LEVELS, ROLE_TAGS, gondolaLengthIn, gondolaById, blockById,
   linkReport, sizeOptions, syncPlacementsFromLibrary, replacePlacementPlanogram, readBlueprint, parseFixtureLabel, blueprintFromImport, newFloorPlan, underlayPathData, sectionRects, gondolaBox, planBounds, secKey, sectionOwners, sectionsFromSpans,
   createBlock, addSectionsToBlock, removeSectionsFromBlock, updateBlock, deleteBlock, addPlacement, removePlacement, unplacePlanogram, freeSpans, planFit, firstFit, placePlanogram, updatePlacement, movePlacement,
-  starterFixtureDoc, addFixture, gondolaSpecFromFixture, fixtureFromGondola, fixtureDifferences, applyFixtureToGondola, entrySectionWidths, entryLengthIn, gondolaRuns, isDoubleSided, runParentId, setGondolaSides, addEndCap, blockStats, selectionTotals, effectiveRules, starterDoc, normalizeDoc, neighboursOfBlock, wantedNeighbours, totalsByName, addGondola, removeGondola, updateGondola, setSectionWidth, moveGondola, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, validateFloorPlan, scoreLayout, GROCERY_STARTER_RULES, GROCERY_STARTER_GROUPS,
+  starterFixtureDoc, addFixture, gondolaSpecFromFixture, fixtureFromGondola, fixtureDifferences, applyFixtureToGondola, entrySectionWidths, entryLengthIn, gondolaRuns, isDoubleSided, runParentId, setGondolaSides, addEndCap, replicateGondola, copyBlockFromPlan, blockSize, blockStats, selectionTotals, effectiveRules, starterDoc, normalizeDoc, neighboursOfBlock, wantedNeighbours, totalsByName, addGondola, removeGondola, updateGondola, setSectionWidth, moveGondola, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, validateFloorPlan, scoreLayout, GROCERY_STARTER_RULES, GROCERY_STARTER_GROUPS,
 } from "./lib/floorplan/index.js";
 import AdjacencyRules from "./AdjacencyRules.jsx";
 import FixtureLibrary from "./FixtureLibrary.jsx";
@@ -30,6 +30,7 @@ const fmtFt = (inches) => `${Math.round((inches / 12) * 10) / 10} ft`;
 const todayISO = () => new Date().toISOString().slice(0, 10);
 const ERRORS = {
   name_required: "Give the block a name.", no_sections: "Pick some sections first.", sections_taken: "Some of those sections already belong to another block.", bad_level: "Choose category or department.",
+  bad_copies: "Choose between 1 and 50 copies.", bad_gap: "The gap can't be negative.", bad_direction: "Choose a direction.", copy_overlaps: "A copy would land on another fixture. Use a bigger gap or another direction.",
   gondola_locked: "That gondola is locked. Unlock it first to move, turn or resize it.", sections_in_use: "A category block still covers those sections. Take them off the block first.", keep_one_section: "A gondola keeps at least one section.", unknown_gondola: "That gondola no longer exists.", not_enough_space: "There isn't enough free space there for that planogram. Pick a side with more free sections, or free some up.", unknown_placement: "That planogram is no longer on the plan.", name_taken: "Another fixture already has that name.",
   width_required: "Enter a width greater than zero.", length_required: "Enter a length greater than zero.", unknown_block: "That block no longer exists.",
 };
@@ -457,7 +458,7 @@ function PlanList({ rows, stores, user, onOpen, onNew, onDelete, loading, error,
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------
-function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fixDoc, onFixturesChanged, onBack, onSaved }) {
+function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fixDoc, otherPlans = [], onLoadPlan, onFixturesChanged, onBack, onSaved }) {
   const [plan, setPlanRaw] = useState(initial);
   const [past, setPast] = useState([]);
   const [future, setFuture] = useState([]);
@@ -472,6 +473,7 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fi
   const [tool, setTool] = useState("select");
   const [form, setForm] = useState({ name: "", level: "category" });
   const [showAdj, setShowAdj] = useState(false);
+  const [dialog, setDialog] = useState(null); // null | "gondola" | "planogram"
   const eff = useMemo(() => resolveStatuses([plan], todayISO())[0].effectiveStatus, [plan.status, plan.eventDate]);
   const canEdit = canEditPlan(user, { status: eff }); // a plan that has reached Pending or Live is not edited in place
   const canApprove = canApprovePlan(user, plan);
@@ -580,13 +582,18 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fi
         <StatusBadge status={eff} />
         <div className="ml-auto flex items-center gap-2">
           {canEdit && <><button className={btnCls + " !px-2"} onClick={undo} disabled={!past.length} title="Undo"><Undo2 size={13} /></button><button className={btnCls + " !px-2"} onClick={redo} disabled={!future.length} title="Redo"><Redo2 size={13} /></button></>}
-          <button className={btnCls} onClick={() => window.print()}><Printer size={12} /> Print</button>
           {canApprove && plan.status === "wip" && <button className={btnCls} onClick={() => changeStatus("approved")}><Check size={12} /> Approve</button>}
-          {plan.status === "approved" && (canApprove || can(user.role, "floorplan.edit")) && <button className={btnCls} onClick={() => changeStatus("wip")}>Return to work in progress</button>}
-          {can(user.role, "floorplan.edit") && !["wip", "historical"].includes(plan.status) && <button className={btnCls} onClick={() => window.confirm("Retire this floor plan to Historical?") && changeStatus("historical")}>Retire</button>}
+          <Menu label="More" align="right">{(close) => (<>
+            <button className={menuItemCls} onClick={() => { close(); window.print(); }}>Print</button>
+            {plan.status === "approved" && (canApprove || can(user.role, "floorplan.edit")) && <button className={menuItemCls} onClick={() => { close(); changeStatus("wip"); }}>Return to work in progress</button>}
+            {can(user.role, "floorplan.edit") && !["wip", "historical"].includes(plan.status) && <button className={menuItemCls} onClick={() => { close(); if (window.confirm("Retire this floor plan to Historical?")) changeStatus("historical"); }}>Retire to Historical</button>}
+          </>)}</Menu>
           {canEdit && <button className={btnPrimary} onClick={save} disabled={saving || !dirty}>{saving ? <RefreshCw size={12} className="animate-spin" /> : <Save size={12} />} {dirty ? "Save" : "Saved"}</button>}
         </div>
       </div>
+      {dialog === "gondola" && <Dialog title="Add a gondola" onClose={() => setDialog(null)}><AddGondolaForm plan={plan} apply={apply} fixtures={fixtureList} fixtureSaved={!!fixDoc} onDone={() => setDialog(null)} /></Dialog>}
+      {dialog === "copyblock" && <Dialog title="Copy a category block from another floor plan" onClose={() => setDialog(null)} wide><CopyBlockFromPlan plan={plan} apply={apply} otherPlans={otherPlans.filter((r) => r.id !== plan.id)} stores={stores} onLoadPlan={onLoadPlan} pickedRefs={pickedRefs} onCopied={(id) => { setActiveId(id); setDialog(null); }} /></Dialog>}
+      {dialog === "planogram" && <Dialog title="Add a planogram to a fixture" onClose={() => setDialog(null)} wide><PlanogramPlacer plan={plan} library={link.library} pickedRefs={pickedRefs} apply={apply} bare onPlaced={(id) => { setActiveId(id); setSelected([id]); setPicked(new Set()); setDialog(null); }} /></Dialog>}
       {msg && <div className={`text-xs rounded border p-2 no-print ${msg.kind === "err" ? "text-red-700 bg-red-50 border-red-200" : "text-green-700 bg-green-50 border-green-200"}`}>{msg.text}</div>}
       {!canEdit && <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded p-2 no-print">{can(user.role, "floorplan.edit") ? `A ${STATUS_STYLE[eff]?.[0] || eff} floor plan can't be edited.` : "You can view this floor plan. Only Floor Planners edit it."}</div>}
 
@@ -595,21 +602,26 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fi
           <div className="flex items-center gap-2 no-print">
             {canEdit && (
               <>
-                <button className={`${btnCls} ${tool === "entrance" ? "!bg-green-50 !border-green-400" : ""}`} onClick={() => setTool(tool === "entrance" ? "select" : "entrance")}><Crosshair size={12} /> {plan.entrance ? "Move entrance" : "Mark entrance"}</button>
-                <button className={`${btnCls} ${tool === "flow" ? "!bg-blue-50 !border-blue-400" : ""}`} onClick={() => setTool(tool === "flow" ? "select" : "flow")}><TrendingUp size={12} /> {tool === "flow" ? "Done drawing route" : "Draw shopper route"}</button>
+                <button className={btnPrimary} onClick={() => setDialog("gondola")}><Plus size={12} /> Add gondola</button>
+                <button className={btnPrimary} onClick={() => setDialog("planogram")}><Plus size={12} /> Add planogram</button>
+                <button className={btnCls} onClick={() => setDialog("copyblock")}><Copy size={12} /> Copy block from a plan</button>
                 <button className={`${btnCls} ${tool === "move" ? "!bg-amber-50 !border-amber-400" : ""}`} onClick={() => setTool(tool === "move" ? "select" : "move")}><Move size={12} /> {tool === "move" ? "Done moving" : "Move gondolas"}</button>
-                {(plan.flowPath || []).length > 0 && <button className={btnCls} onClick={() => setPlan({ ...plan, flowPath: plan.flowPath.slice(0, -1) })}>Remove last point</button>}
-                {(plan.flowPath || []).length > 0 && <button className={btnCls} onClick={() => setPlan({ ...plan, flowPath: [] })}>Clear route</button>}
+                <Menu label="Entrance and route">{(close) => (<>
+                  <button className={menuItemCls} onClick={() => { close(); setTool(tool === "entrance" ? "select" : "entrance"); }}>{plan.entrance ? "Move entrance" : "Mark entrance"}</button>
+                  <button className={menuItemCls} onClick={() => { close(); setTool(tool === "flow" ? "select" : "flow"); }}>{tool === "flow" ? "Done drawing route" : "Draw shopper route"}</button>
+                  <button className={menuItemCls} disabled={!(plan.flowPath || []).length} onClick={() => { close(); setPlan({ ...plan, flowPath: plan.flowPath.slice(0, -1) }); }}>Remove last route point</button>
+                  <button className={menuItemCls} disabled={!(plan.flowPath || []).length} onClick={() => { close(); setPlan({ ...plan, flowPath: [] }); }}>Clear route</button>
+                </>)}</Menu>
+                {(tool === "entrance" || tool === "flow") && <button className={btnCls + " !bg-green-50 !border-green-400"} onClick={() => setTool("select")}>{tool === "flow" ? "Done drawing route" : "Cancel"}</button>}
               </>
             )}
             <span className="ml-auto text-xs text-slate-500">{(plan.gondolas || []).length} gondolas · {fmtFt(totals.totalIn)} of shelf · {fmtFt(totals.unassignedIn)} not yet in a block</span>
           </div>
           <FloorCanvas onMoveGondola={(id, dx, dy) => apply(moveGondola(plan, id, dx, dy))} onMoveBlocked={() => setMsg({ kind: "err", text: ERRORS.gondola_locked })} plan={plan} underlay={underlay} picked={picked} activeBlockId={activeId} selectedBlockIds={selected} tool={tool} readOnly={!canEdit} onSection={onSection} onSectionDouble={onSectionDouble} onBackground={onBackground} onPoint={onPoint} fitKey={plan.id} height={620} />
-          {(plan.gondolas || []).length === 0 && <div className="text-xs text-slate-500">This plan has no gondolas yet. Add them in the panel on the right under Gondolas.</div>}
+          {(plan.gondolas || []).length === 0 && <div className="text-xs text-slate-500">This plan has no gondolas yet. Use Add gondola above to place one.</div>}
         </div>
 
         <div className="space-y-3 no-print">
-          {canEdit && <PlanogramPlacer plan={plan} library={link.library} pickedRefs={pickedRefs} apply={apply} onPlaced={(id) => { setActiveId(id); setSelected([id]); setPicked(new Set()); }} />}
           {canEdit && (
             <div className="bg-white border border-slate-200 rounded-lg p-3">
               <h4 className="font-bold text-slate-800 text-sm mb-1">New category block</h4>
@@ -690,7 +702,7 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fi
             )}
           </div>
 
-          {canEdit && <GondolaPanel plan={plan} apply={apply} fixtures={fixtureList} fixtureSaved={!!fixDoc} onSaveFixture={saveAsFixture} />}
+          {canEdit && <GondolaPanel plan={plan} apply={apply} fixtures={fixtureList} onSaveFixture={saveAsFixture} />}
         </div>
       </div>
     </div>
@@ -725,9 +737,34 @@ function PlanogramBadge({ l }) {
   return <span className={`ml-1.5 text-[10px] px-1 py-px rounded border ${STATUS_CLS[l.library.status] || ""}`} title={l.library.eventDate ? `Event ${l.library.eventDate}` : "No event date"}>{l.library.status}{l.library.eventDate ? ` · ${l.library.eventDate}` : ""}</span>;
 }
 
+// A dialog over the page (Escape or the cross closes it). Used for the Add gondola and Add planogram forms, so they don't sit in the side column.
+function Dialog({ title, onClose, children, wide = false }) {
+  useEffect(() => { const k = (e) => { if (e.key === "Escape") onClose(); }; window.addEventListener("keydown", k, true); return () => window.removeEventListener("keydown", k, true); }, [onClose]);
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-900/30 flex items-start justify-center pt-16 px-3 no-print" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className={`bg-white rounded-lg shadow-xl border border-slate-200 w-full ${wide ? "max-w-2xl" : "max-w-lg"} max-h-[78vh] overflow-auto`}>
+        <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-100 sticky top-0 bg-white z-10"><h3 className="font-bold text-slate-800 text-sm">{title}</h3><button className="text-slate-400 hover:text-slate-700" onClick={onClose} title="Close"><X size={16} /></button></div>
+        <div className="p-4">{children}</div>
+      </div>
+    </div>
+  );
+}
+// A small drop-down of less used actions: keeps the toolbars short.
+function Menu({ label, children, align = "left" }) {
+  const [open, setOpen] = useState(false); const ref = useRef(null);
+  useEffect(() => { if (!open) return undefined; const h = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); }; window.addEventListener("mousedown", h); return () => window.removeEventListener("mousedown", h); }, [open]);
+  return (
+    <div className="relative" ref={ref}>
+      <button className={btnCls} onClick={() => setOpen(!open)} aria-haspopup="menu" aria-expanded={open}>{label} <ChevronDown size={11} /></button>
+      {open && <div role="menu" className={`absolute z-30 mt-1 min-w-44 bg-white border border-slate-200 rounded-lg shadow-lg py-1 ${align === "right" ? "right-0" : "left-0"}`}>{children(() => setOpen(false))}</div>}
+    </div>
+  );
+}
+const menuItemCls = "block w-full text-left text-xs px-3 py-1.5 hover:bg-slate-50 disabled:opacity-40";
+
 // Put a planogram from the library straight onto a fixture: pick a side (or click the section to start at), pick the planogram.
 // The category block and the placement are made together, sized to the planogram.
-function PlanogramPlacer({ plan, library, pickedRefs, apply, onPlaced }) {
+function PlanogramPlacer({ plan, library, pickedRefs, apply, onPlaced, bare = false }) {
   const [runId, setRunId] = useState("");
   const [q, setQ] = useState("");
   const spans = useMemo(() => freeSpans(plan), [plan]);
@@ -744,8 +781,8 @@ function PlanogramPlacer({ plan, library, pickedRefs, apply, onPlaced }) {
     });
   }, [library, q, target, start, plan]);
   return (
-    <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-2">
-      <h4 className="font-bold text-slate-800 text-sm">Place a planogram on a fixture</h4>
+    <div className={bare ? "space-y-2" : "bg-white border border-slate-200 rounded-lg p-3 space-y-2"}>
+      {!bare && <h4 className="font-bold text-slate-800 text-sm">Place a planogram on a fixture</h4>}
       {!runsWithSpace.length ? <p className="text-xs text-slate-500">Every section is already on a block. Free some up, or add a gondola, to place more planograms.</p> : (
         <>
           {start
@@ -762,6 +799,64 @@ function PlanogramPlacer({ plan, library, pickedRefs, apply, onPlaced }) {
             {!rows.length && <div className="text-xs text-slate-400 py-2">{(library || []).length ? "No planogram matches." : "No planograms are available to you yet."}</div>}
           </div>
           <p className="text-[10px] text-slate-400">The block takes just enough free sections to hold the planogram (a cooler takes one door per planogram section) and is named after its category.</p>
+        </>
+      )}
+    </div>
+  );
+}
+
+// Copy a category block, with the planograms on it, from another floor plan onto free sections of this one.
+function CopyBlockFromPlan({ plan, apply, otherPlans, stores, onLoadPlan, pickedRefs, onCopied }) {
+  const [srcId, setSrcId] = useState("");
+  const [src, setSrc] = useState(null);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [runId, setRunId] = useState("");
+  const [q, setQ] = useState("");
+  const storeName = (id) => (stores || []).find((x) => x.id === id)?.name || "";
+  const spans = useMemo(() => freeSpans(plan), [plan]);
+  const runs = useMemo(() => { const m = new Map(); for (const sp of spans) { const c = m.get(sp.runId) || { runId: sp.runId, label: sp.label, side: sp.side, widthIn: 0 }; c.widthIn += sp.widthIn; m.set(sp.runId, c); } return [...m.values()]; }, [spans]);
+  const start = useMemo(() => [...pickedRefs].sort((a, b) => a.idx - b.idx)[0] || null, [pickedRefs]);
+  const target = start ? start.gondolaId : (runs.find((r) => r.runId === runId) ? runId : runs[0]?.runId || "");
+  const choose = async (id) => {
+    setSrcId(id); setSrc(null); setErr(""); if (!id) return; setBusy(true);
+    try { setSrc(await onLoadPlan(id)); } catch (e) { setErr(e.message || String(e)); }
+    setBusy(false);
+  };
+  const rows = useMemo(() => {
+    if (!src || !target) return [];
+    const ql = q.toLowerCase().trim();
+    return (src.blocks || []).filter((b) => !ql || b.name.toLowerCase().includes(ql)).map((b) => {
+      const size = blockSize(src, b);
+      const n = (src.placements || []).filter((x) => x.blockId === b.id).length;
+      const r = copyBlockFromPlan(plan, src, b.id, { runId: target, startIdx: start ? start.idx : null });
+      return { b, size, n, ok: r.ok, note: r.ok ? `fits from section ${(r.fit.idx[0] ?? 0) + 1}${Math.abs(r.widthDiffIn) > 1 ? (r.widthDiffIn > 0 ? `, ${fmtFt(r.widthDiffIn)} spare` : "") : ""}` : "not enough free space here" };
+    });
+  }, [src, target, start, plan, q]);
+  return (
+    <div className="space-y-2">
+      <div><label className={labelCls}>Copy from floor plan</label>
+        <select className={inputCls} value={srcId} onChange={(e) => choose(e.target.value)}><option value="">Choose a floor plan…</option>{otherPlans.map((r) => <option key={r.id} value={r.id}>{r.name}{storeName(r.storeId) ? ` · ${storeName(r.storeId)}` : ""} · {r.status}</option>)}</select></div>
+      {busy && <p className="text-xs text-slate-500">Loading…</p>}
+      {err && <p className="text-xs text-red-700">{err}</p>}
+      {src && !runs.length && <p className="text-xs text-slate-500">Every section here is already on a block. Free some up, or add a gondola, first.</p>}
+      {src && runs.length > 0 && (
+        <>
+          {start
+            ? <p className="text-xs text-slate-700">Starting at the section you picked. Clear your picks to choose a side instead.</p>
+            : <div><label className={labelCls}>Put it on this side</label><select className={inputCls} value={target} onChange={(e) => setRunId(e.target.value)}>{runs.map((r) => <option key={r.runId} value={r.runId}>{r.label}{r.side ? ` · side ${r.side}` : ""} · {fmtFt(r.widthIn)} free</option>)}</select></div>}
+          <input className={inputCls} placeholder="Search blocks by name" value={q} onChange={(e) => setQ(e.target.value)} />
+          <div className="max-h-56 overflow-auto divide-y divide-slate-100">
+            {rows.map(({ b, size, n, ok, note }) => (
+              <div key={b.id} className="flex items-center gap-2 py-1 text-xs">
+                <span className="w-3 h-3 rounded-sm shrink-0" style={{ background: b.color || "#cbd5e1" }} />
+                <div className="flex-1 min-w-0"><div className="font-semibold text-slate-800 truncate">{b.name}</div>
+                  <div className="text-slate-500 truncate">{fmtFt(size.widthIn)} · {size.sections} section{size.sections === 1 ? "" : "s"} · {n} planogram{n === 1 ? "" : "s"}<span className={ok ? " text-green-700" : " text-amber-700"}> · {note}</span></div></div>
+                <button className={btnCls + " !py-0.5"} disabled={!ok} onClick={() => { const r = copyBlockFromPlan(plan, src, b.id, { runId: target, startIdx: start ? start.idx : null }); if (apply(r)) onCopied?.(r.block.id); }}>Copy</button>
+              </div>))}
+            {!rows.length && <div className="text-xs text-slate-400 py-2">That floor plan has no category blocks.</div>}
+          </div>
+          <p className="text-[10px] text-slate-400">The copy keeps the name, colour and planograms. It takes just enough free sections to match the original width (a cooler takes one door per original section). The other floor plan is not changed.</p>
         </>
       )}
     </div>
@@ -894,12 +989,11 @@ function BlockDetail({ adjRules = [], adjGroups = {}, plan, block, stat, planogr
   );
 }
 
-function GondolaPanel({ plan, apply, fixtures = [], fixtureSaved = false, onSaveFixture }) {
-  const [fixId, setFixId] = useState("");
-  const [open, setOpen] = useState((plan.gondolas || []).length === 0);
-  const [f, setF] = useState({ label: "", kind: "gondola", ft: "", sectionFt: "4", x: "", y: "", angle: "0", double: false });
+function GondolaPanel({ plan, apply, fixtures = [], onSaveFixture }) {
+  const [open, setOpen] = useState(false);
   const [expanded, setExpanded] = useState(null);
-  const freeSpot = () => { const b = planBounds(plan, 0); return (plan.gondolas || []).length ? { x: Math.round(b.x0), y: Math.round(b.y1 + 60) } : { x: 0, y: 0 }; };
+  const [repFor, setRepFor] = useState(null);
+  const [rep, setRep] = useState({ copies: 3, direction: "right", gapFt: 6 });
   return (
     <div className="bg-white border border-slate-200 rounded-lg p-3">
       <button className="w-full flex items-center justify-between font-bold text-slate-800 text-sm" onClick={() => setOpen(!open)}>Gondolas ({(plan.gondolas || []).length}) {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}</button>
@@ -918,7 +1012,17 @@ function GondolaPanel({ plan, apply, fixtures = [], fixtureSaved = false, onSave
                       <button className={btnCls + " !py-0.5"} title="Add an end cap across the far end" onClick={() => apply(addEndCap(plan, g.id, { end: "far" }))}><Plus size={11} /> End cap</button>
                       <button className={btnCls + " !py-0.5"} disabled={g.locked} title="Add a section at the far end of side A" onClick={() => apply(addSectionsToGondola(plan, g.id, { count: 1, widthIn: g.sections[g.sections.length - 1]?.widthIn || 48 }))}><Plus size={11} /> Section</button>
                       <button className={btnCls + " !py-0.5"} disabled={g.locked || g.sections.length < 2} title="Remove the last section" onClick={() => apply(removeSectionsFromGondola(plan, g.id, 1))}><Trash2 size={11} /> Section</button>
+                      <button className={btnCls + " !py-0.5 " + (repFor === g.id ? "!bg-sky-50 !border-sky-300" : "")} title="Make copies in a row, with a gap between them" onClick={() => setRepFor(repFor === g.id ? null : g.id)}><Copy size={11} /> Replicate</button>
                       <button className={btnCls + " !py-0.5"} title="Save this gondola's type, sections, depth, height and sides as a library fixture" onClick={() => { const name = window.prompt("Name for the library fixture", g.label || "Fixture"); if (name) onSaveFixture?.(fixtureFromGondola(g, name)); }}>Save as fixture</button>
+                      {repFor === g.id && (
+                        <div className="w-full flex items-end gap-1.5 flex-wrap bg-sky-50 border border-sky-200 rounded p-1.5" data-testid="replicate-form">
+                          <label className="text-[10px] text-slate-500">Copies<input type="number" min="1" max="50" className="w-14 border border-slate-300 rounded px-1 py-0.5 text-xs block" value={rep.copies} onChange={(e) => setRep({ ...rep, copies: e.target.value })} /></label>
+                          <label className="text-[10px] text-slate-500">Direction<select className="border border-slate-300 rounded px-1 py-0.5 text-xs block" value={rep.direction} onChange={(e) => setRep({ ...rep, direction: e.target.value })}><option value="right">To the right</option><option value="left">To the left</option><option value="up">Up</option><option value="down">Down</option></select></label>
+                          <label className="text-[10px] text-slate-500">Gap (ft), aisle<input type="number" step="0.5" min="0" className="w-16 border border-slate-300 rounded px-1 py-0.5 text-xs block" value={rep.gapFt} onChange={(e) => setRep({ ...rep, gapFt: e.target.value })} /></label>
+                          <button className={btnCls + " !py-0.5"} onClick={() => { const r = replicateGondola(plan, g.id, { copies: rep.copies, direction: rep.direction, gapIn: Number(rep.gapFt) * 12 }); apply(r); if (r.ok) setRepFor(null); }}>Make copies</button>
+                          <span className="text-[10px] text-slate-500 w-full">Copies keep the type, sections, depth, height and sides. They start unlocked and empty (no blocks or planograms).</span>
+                        </div>
+                      )}
                       {g.locked && <span className="text-[10px] text-amber-700">Locked: position, direction and size are fixed.</span>}
                       {g.fixtureId && (() => { const e = fixtures.find((x) => x.id === g.fixtureId); const d = fixtureDifferences(g, e); return !d.length ? <span className="text-[10px] text-slate-400">From library: {e.name}</span> : d[0].type === "fixture_missing" ? <span className="text-[10px] text-amber-700">Its library fixture was removed.</span> : (
                         <span className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">Differs from library "{e.name}" ({d.map((x) => ({ sections: "sections", depth: "depth", height: "height", kind: "type", sides: "sides" }[x.type])).join(", ")}) <button className="underline ml-1 disabled:opacity-40" disabled={g.locked} onClick={() => apply(applyFixtureToGondola(plan, g.id, e))}>Update from library</button></span>); })()}
@@ -945,11 +1049,24 @@ function GondolaPanel({ plan, apply, fixtures = [], fixtureSaved = false, onSave
               </div>
             ))}
           </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// The two ways to add a gondola: from the fixture library, or by typing its size. Used in the Add gondola dialog.
+function AddGondolaForm({ plan, apply, fixtures = [], fixtureSaved = false, onDone }) {
+  const [fixId, setFixId] = useState("");
+  const [f, setF] = useState({ label: "", kind: "gondola", ft: "", sectionFt: "4", x: "", y: "", angle: "0", double: false });
+  const freeSpot = () => { const b = planBounds(plan, 0); return (plan.gondolas || []).length ? { x: Math.round(b.x0), y: Math.round(b.y1 + 60) } : { x: 0, y: 0 }; };
+  return (
+    <div className="space-y-3">
           <div className="border-t border-slate-100 pt-2 space-y-1.5">
             <label className={labelCls}>Add from the fixture library{!fixtureSaved && <span className="normal-case font-normal text-amber-700"> (suggested fixtures until you save your own)</span>}</label>
             <div className="flex gap-1.5">
               <select className={inputCls} value={fixId} onChange={(e) => setFixId(e.target.value)}><option value="">Choose a fixture…</option>{fixtures.map((x) => <option key={x.id} value={x.id}>{x.name} · {feetLabel(entryLengthIn(x))}</option>)}</select>
-              <button className={btnCls} disabled={!fixId} onClick={() => { const e = fixtures.find((x) => x.id === fixId); if (!e) return; const p = freeSpot(); if (apply(addGondola(plan, gondolaSpecFromFixture(e, { x: p.x, y: p.y, label: f.label })))) setFixId(""); }}><Plus size={12} /> Place</button>
+              <button className={btnCls} disabled={!fixId} onClick={() => { const e = fixtures.find((x) => x.id === fixId); if (!e) return; const p = freeSpot(); if (apply(addGondola(plan, gondolaSpecFromFixture(e, { x: p.x, y: p.y, label: f.label })))) setFixId(""); onDone?.(); }}><Plus size={12} /> Place</button>
             </div>
             <p className="text-[10px] text-slate-400">Placed in free space below the drawing; move it with Move gondolas or type its position. Manage the library from the Floor Planning list.</p>
           </div>
@@ -960,10 +1077,8 @@ function GondolaPanel({ plan, apply, fixtures = [], fixtureSaved = false, onSave
             <input type="number" className={inputCls} placeholder="Length (ft)" value={f.ft} onChange={(e) => setF({ ...f, ft: e.target.value })} />
             <input type="number" className={inputCls} placeholder="Section (ft)" value={f.sectionFt} onChange={(e) => setF({ ...f, sectionFt: e.target.value })} />
             <label className="col-span-2 flex items-center gap-2 text-xs text-slate-600"><input type="checkbox" checked={!!f.double} onChange={(e) => setF({ ...f, double: e.target.checked })} /> Shelving on both sides</label>
-            <button className={btnCls + " col-span-2 justify-center"} disabled={!(Number(f.ft) > 0)} onClick={() => { const p = freeSpot(); if (apply(addGondola(plan, { label: f.label, kind: f.kind, lengthIn: Number(f.ft) * 12, sectionIn: Number(f.sectionFt) * 12 || 48, x: p.x, y: p.y, doubleSided: !!f.double, angle: Number(f.angle), depthIn: f.kind === "cooler" || f.kind === "freezer" ? 36 : 24 }))) setF({ ...f, label: "", ft: "" }); }}><Plus size={12} /> Add gondola</button>
+            <button className={btnCls + " col-span-2 justify-center"} disabled={!(Number(f.ft) > 0)} onClick={() => { const p = freeSpot(); if (apply(addGondola(plan, { label: f.label, kind: f.kind, lengthIn: Number(f.ft) * 12, sectionIn: Number(f.sectionFt) * 12 || 48, x: p.x, y: p.y, doubleSided: !!f.double, angle: Number(f.angle), depthIn: f.kind === "cooler" || f.kind === "freezer" ? 36 : 24 }))) setF({ ...f, label: "", ft: "" }); onDone?.(); }}><Plus size={12} /> Add gondola</button>
           </div>
-        </div>
-      )}
     </div>
   );
 }
@@ -1016,7 +1131,7 @@ export default function FloorPlanningModule({ role, userId, stores = [], planogr
       {view === "fixtures" && <FixtureLibrary role={role} userId={userId} onBack={() => setView("list")} onChanged={setFixDoc} />}
       {view === "rules" && <AdjacencyRules role={role} userId={userId} stores={stores} onBack={() => setView("list")} onChanged={setAdjDoc} />}
       {view === "new" && <NewPlanFlow stores={stores} blueprints={blueprints} onCreate={create} onCancel={() => setView("list")} />}
-      {view === "editor" && opened && <Editor key={opened.plan.id} initial={opened.plan} isNew={opened.isNew} underlay={opened.underlay} user={user} stores={stores} planograms={planograms} adjDoc={adjDoc} fixDoc={fixDoc} onFixturesChanged={setFixDoc} onBack={() => { setView("list"); setOpened(null); reload(); }} onSaved={() => reload()} />}
+      {view === "editor" && opened && <Editor key={opened.plan.id} initial={opened.plan} isNew={opened.isNew} underlay={opened.underlay} user={user} stores={stores} planograms={planograms} adjDoc={adjDoc} fixDoc={fixDoc} otherPlans={rows} onLoadPlan={loadFloorPlan} onFixturesChanged={setFixDoc} onBack={() => { setView("list"); setOpened(null); reload(); }} onSaved={() => reload()} />}
     </div>
   );
 }

@@ -1,7 +1,7 @@
 // Placing a planogram straight onto a fixture: pick a side of a gondola (or click sections), pick a planogram from the library, and the
 // category block and the placement are made together. The block covers just enough free sections to hold the planogram's width.
 import { gondolaRuns, gondolaById, runParentId } from "./model.js";
-import { sectionOwners, secKey, createBlock, addPlacement, deleteBlock } from "./editor.js";
+import { sectionOwners, secKey, createBlock, addPlacement, deleteBlock, sectionsFromSpans } from "./editor.js";
 
 const EPS = 0.01;
 const sum = (a) => a.reduce((n, x) => n + x, 0);
@@ -67,4 +67,34 @@ export function unplacePlanogram(plan, placementId) {
   const others = next.placements.some((p) => p.blockId === pl.blockId);
   if (blk && blk.fromPlanogram && !others) { const d = deleteBlock(next, blk.id); if (d.ok) next = d.plan; return { ok: true, plan: next, removedBlock: true }; }
   return { ok: true, plan: next, removedBlock: false };
+}
+
+// ---------- copy a category block from another floor plan ----------
+// How wide a block is in its own plan, how many sections it covers, and whether it sits on a cooler or freezer.
+export function blockSize(plan, block) {
+  const refs = sectionsFromSpans(block.spans || []);
+  const widths = refs.map((r) => gondolaById(plan, r.gondolaId)?.sections?.[r.idx]?.widthIn || 0);
+  const cold = refs.some((r) => isCold(gondolaById(plan, r.gondolaId)));
+  return { sections: refs.length, widthIn: sum(widths), widthsIn: widths, cold };
+}
+// Put a copy of a block (and the planograms placed on it) from another plan onto free sections of this one. Dry fixtures: as many free
+// sections as it takes to match the block's width; cooler and freezer: one door per section of the original. The copy keeps name, level,
+// colour, role and zone, and the same planogram links, so the Phase 2 checks run on it straight away. The other plan is not changed.
+export function copyBlockFromPlan(plan, srcPlan, srcBlockId, { runId, startIdx = null } = {}) {
+  const sb = (srcPlan?.blocks || []).find((b) => b.id === srcBlockId); if (!sb) return { ok: false, error: "unknown_block", plan };
+  const g = gondolaById(plan, runId); if (!g) return { ok: false, error: "unknown_gondola", plan };
+  const size = blockSize(srcPlan, sb); if (!(size.widthIn > 0)) return { ok: false, error: "width_required", plan };
+  const need = { widthIn: size.widthIn, doors: isCold(g) ? size.sections : 0 };
+  const found = startIdx == null ? firstFit(plan, runId, need) : { startIdx, fit: planFit(plan, runId, startIdx, need) };
+  if (!found || !found.fit.enough) return { ok: false, error: "not_enough_space", plan, needIn: size.widthIn, freeIn: found ? found.fit.coveredIn : 0 };
+  const made = createBlock(plan, { name: sb.name, level: sb.level || "category", color: sb.color, roleTag: sb.role || null, refs: found.fit.idx.map((i) => ({ gondolaId: runId, idx: i })) });
+  if (!made.ok) return made;
+  let next = made.plan; let block = made.block;
+  if (sb.zone) { block = { ...block, zone: sb.zone }; next = { ...next, blocks: next.blocks.map((b) => (b.id === block.id ? block : b)) }; }
+  let count = 0;
+  for (const pl of (srcPlan.placements || []).filter((x) => x.blockId === sb.id)) {
+    const r = addPlacement(next, { blockId: block.id, planogramId: pl.planogramId, name: pl.name, widthIn: pl.widthIn, exists: pl.exists !== false, sectionWidthsIn: pl.sectionWidthsIn });
+    if (r.ok) { next = r.plan; count++; }
+  }
+  return { ok: true, plan: next, block, placements: count, fit: found.fit, widthDiffIn: found.fit.coveredIn - size.widthIn };
 }

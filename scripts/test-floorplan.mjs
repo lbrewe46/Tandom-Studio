@@ -10,7 +10,7 @@ const { ft, feetLabel, makeGondola, makeBlock, makePlacement, makePath, makeFloo
   effectiveRules, scoreLayout, blockNeighbors, compareNeighbors, GROCERY_STARTER_RULES, GROCERY_STARTER_GROUPS,
   parseLength, parseFixtureLabel, matchLabels, gondolaFromOutline, can, visibleFloorPlans, canEditPlan, canApprovePlan,
   readBlueprint, flatten, parseDxfStructure, cleanText, sectionRects, planBounds, spansFromSections, createBlock, addSectionsToBlock, removeSectionsFromBlock, deleteBlock, addPlacement, movePlacement, updatePlacement,
-  blockStats, selectionTotals, totalsByName, addGondola, moveGondola, updateGondola, setSectionWidth, removeGondola, compactUnderlay, underlayPathData, blueprintFromImport, newFloorPlan, clipToFixtures, resolveStatuses, parsePsaDoors, librarySummaries, sizeOptions, linkPlacements, linkReport, syncPlacementsFromLibrary, doorChecks, resizeNeeds, resizeRequestsAcrossPlans, emptyDoc, starterDoc, normalizeDoc, validateRule, addRule, updateRule, deleteRule, acceptSuggestions, setGroup, deleteGroup, copyRules, rulesToCsv, rulesFromCsv, applyUpload, freeSpans, planFit, firstFit, placePlanogram, unplacePlanogram, emptyFixtureDoc, starterFixtureDoc, validateFixture, addFixture, updateFixture, deleteFixture, acceptFixtureSuggestions, gondolaSpecFromFixture, fixtureFromGondola, fixtureDifferences, applyFixtureToGondola, entryLengthIn, gondolaBox, gondolaRuns, gondolaById, isDoubleSided, setGondolaSides, addEndCap, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, buildMatrix, matrixCategories, neighboursOfBlock, wantedNeighbours, planToRow, planFromRow, blueprintToRow, blueprintFromRow } = fp;
+  blockStats, selectionTotals, totalsByName, replicateGondola, copyBlockFromPlan, blockSize, addGondola, moveGondola, updateGondola, setSectionWidth, removeGondola, compactUnderlay, underlayPathData, blueprintFromImport, newFloorPlan, clipToFixtures, resolveStatuses, parsePsaDoors, librarySummaries, sizeOptions, linkPlacements, linkReport, syncPlacementsFromLibrary, doorChecks, resizeNeeds, resizeRequestsAcrossPlans, emptyDoc, starterDoc, normalizeDoc, validateRule, addRule, updateRule, deleteRule, acceptSuggestions, setGroup, deleteGroup, copyRules, rulesToCsv, rulesFromCsv, applyUpload, freeSpans, planFit, firstFit, placePlanogram, unplacePlanogram, emptyFixtureDoc, starterFixtureDoc, validateFixture, addFixture, updateFixture, deleteFixture, acceptFixtureSuggestions, gondolaSpecFromFixture, fixtureFromGondola, fixtureDifferences, applyFixtureToGondola, entryLengthIn, gondolaBox, gondolaRuns, gondolaById, isDoubleSided, setGondolaSides, addEndCap, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, buildMatrix, matrixCategories, neighboursOfBlock, wantedNeighbours, planToRow, planFromRow, blueprintToRow, blueprintFromRow } = fp;
 
 let passed = 0;
 const test = (name, fn) => { try { fn(); passed++; console.log("  ok  " + name); } catch (e) { console.error("FAIL " + name + "\n", e); process.exitCode = 1; } };
@@ -789,6 +789,77 @@ test("taking a planogram off removes the block made for it, but keeps a block th
   let by = createBlock(dp(), { name: "By hand", refs: refs("gd", 0) }).plan; by = addPlacement(by, { blockId: by.blocks[0].id, name: "x", widthIn: 48 }).plan;
   assert.equal(unplacePlanogram(by, by.placements[0].id).removedBlock, false); // a block made by hand stays
   assert.equal(unplacePlanogram(by, "nope").error, "unknown_placement");
+});
+
+console.log("replicate gondola");
+const rp = () => addGondola({ gondolas: [], blocks: [], placements: [] }, { id: "ga", label: "Aisle 1", lengthIn: 96, depthIn: 30, heightIn: 60, doubleSided: true, x: 0, y: 0, fixtureId: "fx1" }).plan;
+test("copies go in a row with the gap between them, and are new, empty, unlocked gondolas", () => {
+  let p = rp(); p = { ...p, gondolas: [{ ...p.gondolas[0], locked: true }] };
+  const r = replicateGondola(p, "ga", { copies: 3, direction: "right", gapIn: 72 });
+  assert.ok(r.ok); assert.equal(r.plan.gondolas.length, 4);
+  assert.deepEqual(r.gondolas.map((g) => g.x), [168, 336, 504]); // 96 long + 72 gap
+  assert.deepEqual(r.gondolas.map((g) => g.label), ["Aisle 2", "Aisle 3", "Aisle 4"]);
+  assert.ok(r.gondolas.every((g) => !g.locked && g.fixtureId === "fx1" && g.depthIn === 30 && g.heightIn === 60 && g.sectionsB.length === g.sections.length));
+  assert.equal(new Set(r.plan.gondolas.flatMap((g) => [...g.sections, ...g.sectionsB].map((s) => s.id))).size, 4 * 4); // no shared section ids
+});
+test("copies can go up, down or left, and the original keeps its blocks while copies carry none", () => {
+  let p = rp(); p = createBlock(p, { name: "Cereal", refs: refs("ga", 0, 1) }).plan;
+  const up = replicateGondola(p, "ga", { copies: 2, direction: "up", gapIn: 0 });
+  assert.ok(up.ok); assert.equal(up.gondolas[0].y, 30); assert.equal(up.gondolas[1].y, 60); assert.equal(up.plan.blocks.length, 1);
+  const left = replicateGondola(rp(), "ga", { copies: 1, direction: "left", gapIn: 48 });
+  assert.equal(left.gondolas[0].x, -144);
+});
+test("copies of a gondola turned up and down step by its length along y, and unequal sections are kept", () => {
+  let p = addGondola({ gondolas: [], blocks: [], placements: [] }, { id: "gv", sections: [48, 36], angle: 90, x: 0, y: 0, depthIn: 24 }).plan;
+  const r = replicateGondola(p, "gv", { copies: 1, direction: "up", gapIn: 60 });
+  assert.equal(r.gondolas[0].y, 84 + 60); assert.deepEqual(r.gondolas[0].sections.map((s) => s.widthIn), [48, 36]);
+});
+test("refuses a copy that would land on another fixture, too many copies, a bad gap and unknown gondolas", () => {
+  const p = rp();
+  assert.equal(replicateGondola(p, "ga", { copies: 2, direction: "right", gapIn: -1 }).error, "bad_gap");
+  assert.equal(replicateGondola(p, "ga", { copies: 51 }).error, "bad_copies");
+  assert.equal(replicateGondola(p, "nope", {}).error, "unknown_gondola");
+  const blocked = addGondola(p, { id: "gz", lengthIn: 48, x: 200, y: 0, depthIn: 24 }).plan;
+  const r = replicateGondola(blocked, "ga", { copies: 3, direction: "right", gapIn: 72 });
+  assert.equal(r.error, "copy_overlaps"); assert.equal(r.plan.gondolas.length, 2);
+});
+
+console.log("copy a block from another plan");
+const srcPlan = () => {
+  let p = addGondola({ gondolas: [], blocks: [], placements: [] }, { id: "s1", lengthIn: 144, depthIn: 24, x: 0, y: 0 }).plan; // 3 sections of 48
+  p = addGondola(p, { id: "c1", kind: "cooler", sections: [30, 30, 30], depthIn: 30, x: 0, y: 100 }).plan;
+  p = createBlock(p, { name: "Cereal", refs: refs("s1", 0, 1), color: "#aa5500" }).plan;
+  const bid = p.blocks[0].id; p = { ...p, blocks: p.blocks.map((b) => ({ ...b, zone: "center" })) };
+  p = addPlacement(p, { blockId: bid, planogramId: "pg1", name: "Cereal 8ft", widthIn: 96 }).plan;
+  p = createBlock(p, { name: "Beer", refs: refs("c1", 0, 1, 2) }).plan;
+  return p;
+};
+const dstPlan = () => { let p = addGondola({ gondolas: [], blocks: [], placements: [] }, { id: "d1", lengthIn: 192, depthIn: 24 }).plan; p = addGondola(p, { id: "dc", kind: "cooler", sections: [36, 36, 36, 36], depthIn: 30, x: 0, y: 100 }).plan; return p; };
+test("a copy keeps name, colour, zone and planogram links, and lands on the first free stretch that is wide enough", () => {
+  const src = srcPlan(); const dst = dstPlan();
+  const r = copyBlockFromPlan(dst, src, src.blocks[0].id, { runId: "d1" });
+  assert.ok(r.ok); assert.equal(r.block.name, "Cereal"); assert.equal(r.block.color, "#aa5500"); assert.equal(r.block.zone, "center");
+  assert.equal(r.placements, 1); assert.equal(r.plan.placements[0].planogramId, "pg1"); assert.equal(r.plan.placements[0].widthIn, 96);
+  assert.deepEqual(r.plan.blocks[0].spans, [{ gondolaId: "d1", from: 0, to: 1 }]);
+  assert.equal(src.blocks.length, 2); assert.equal(src.placements.length, 1); // the other plan is untouched
+});
+test("a second copy goes after the first, a pick sets the start, and a copy that does not fit is refused", () => {
+  const src = srcPlan(); const dst = dstPlan();
+  let r = copyBlockFromPlan(dst, src, src.blocks[0].id, { runId: "d1" });
+  r = copyBlockFromPlan(r.plan, src, src.blocks[0].id, { runId: "d1" });
+  assert.ok(r.ok); assert.deepEqual(r.plan.blocks[1].spans, [{ gondolaId: "d1", from: 2, to: 3 }]);
+  const third = copyBlockFromPlan(r.plan, src, src.blocks[0].id, { runId: "d1" });
+  assert.equal(third.error, "not_enough_space");
+  const picked = copyBlockFromPlan(dst, src, src.blocks[0].id, { runId: "d1", startIdx: 2 });
+  assert.deepEqual(picked.plan.blocks[0].spans, [{ gondolaId: "d1", from: 2, to: 3 }]);
+});
+test("a cooler block takes one door per original section, even when the doors differ in width", () => {
+  const src = srcPlan(); const dst = dstPlan();
+  const beer = src.blocks.find((b) => b.name === "Beer");
+  assert.equal(blockSize(src, beer).sections, 3); assert.ok(blockSize(src, beer).cold);
+  const r = copyBlockFromPlan(dst, src, beer.id, { runId: "dc" });
+  assert.ok(r.ok); assert.deepEqual(r.plan.blocks[0].spans, [{ gondolaId: "dc", from: 0, to: 2 }]);
+  assert.equal(copyBlockFromPlan(dst, src, "nope", { runId: "dc" }).error, "unknown_block");
 });
 
 console.log(`\n${passed} passed`);
