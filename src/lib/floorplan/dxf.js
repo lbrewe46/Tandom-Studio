@@ -354,9 +354,26 @@ export function readBlueprint(text, options = {}) {
     const { h, f, a0, a1, c0, c1, far } = found;
     // the cap's length runs across the host; its depth reaches away along the host's direction; its origin corner is the far side in that direction
     const ao = a1, co = c0, r2 = (v) => Math.round(v * 100) / 100;
-    const g = makeGondola({ id, label: `${h.label ? h.label.split(" ")[0] + " " : ""}end cap ${far ? "far" : "near"}`.replace(/^ /, ""), kind: "endcap", sectionIn: c1 - c0, lengthIn: c1 - c0, depthIn: r2(a1 - a0), heightIn: h.heightIn, angle: (h.angle + 90) % 360, x: r2(ao * f.u[0] + co * f.v[0]), y: r2(ao * f.u[1] + co * f.v[1]) });
+    const g = makeGondola({ id, label: "End cap", kind: "endcap", sectionIn: c1 - c0, lengthIn: c1 - c0, depthIn: r2(a1 - a0), heightIn: h.heightIn, angle: (h.angle + 90) % 360, x: r2(ao * f.u[0] + co * f.v[0]), y: r2(ao * f.u[1] + co * f.v[1]) });
     angledIds.add(id);
-    angledFixtures.push({ outlineId: id, label: g.label, parsed: null, gondola: g, notes: [{ type: "angled", angle: g.angle, sides: 1 }, { type: "endcap", host: h.label || h.id }], distIn: 0 });
+    angledFixtures.push({ outlineId: id, label: g.label, parsed: null, gondola: g, notes: [{ type: "angled", angle: g.angle, sides: 1 }, { type: "endcap", host: h.label || h.id }], distIn: 0, capOf: h.id, capCentre: [(a0 + a1) / 2 * f.u[0] + (c0 + c1) / 2 * f.v[0], (a0 + a1) / 2 * f.u[1] + (c0 + c1) / 2 * f.v[1]], capFar: far });
+  }
+  // name each end cap for the end of its gondola that faces the store's front door: "G1 Cap Front" and "G1 Cap Rear"
+  {
+    const entranceText = allTexts.find((t) => /\b(entrance|entry)\b/i.test(t.text));
+    const doorPts = entranceText ? [] : flat.segs.filter((sg) => /door/i.test(shortLayer(sg.layer))).flatMap((sg) => sg.pts.map(([x, y]) => [x * factor, y * factor]));
+    const toDoor = (pt) => (entranceText ? Math.hypot(pt[0] - entranceText.x, pt[1] - entranceText.y) : doorPts.length ? Math.min(...doorPts.map((d) => Math.hypot(pt[0] - d[0], pt[1] - d[1]))) : pt[1]); // no door at all: the bottom of the drawing is the front
+    const byHost = new Map();
+    for (const fx of angledFixtures) if (fx.capOf) (byHost.get(fx.capOf) || byHost.set(fx.capOf, []).get(fx.capOf)).push(fx);
+    for (const [hid, caps] of byHost) {
+      const h = angledFixtures.find((fx) => fx.gondola.id === hid)?.gondola; const tag = h && h.label ? h.label.split(" ")[0] : "";
+      const fr = h ? gondolaFrame(h) : null;
+      // when a gondola has one cap, compare it with the gondola's opposite end
+      let frontOf = (fx) => toDoor(fx.capCentre);
+      if (caps.length === 1 && h) { const L = gondolaLengthIn(h), D = h.depthIn || 24, at = (along) => [h.x + fr.u[0] * along + fr.v[0] * D / 2, h.y + fr.u[1] * along + fr.v[1] * D / 2]; const other = at(caps[0].capFar ? 0 : L); frontOf = (fx) => toDoor(fx.capCentre) - toDoor(other); }
+      const sorted = [...caps].sort((x, y) => frontOf(x) - frontOf(y));
+      sorted.forEach((fx, i) => { const word = caps.length === 1 ? (frontOf(fx) <= 0 ? "Front" : "Rear") : i === 0 ? "Front" : "Rear"; fx.label = `${tag ? tag + " " : ""}Cap ${word}`; fx.gondola = { ...fx.gondola, label: fx.label }; });
+    }
   }
   const fixtures = m2.matched.map((m) => {
     const o = byId[m.outlineId];

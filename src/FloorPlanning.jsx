@@ -40,7 +40,7 @@ const ERRORS = {
 
 // ------------------------------------------------------------------------------------------------------------------------------
 // The drawing: pan (drag), zoom (wheel), click sections. Plan coordinates are inches with y up; the screen flips y.
-function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null, selectedBlockIds = [], tool = "select", readOnly = false, onSection, onSectionDouble, onBackground, onPoint, onBox, heat = null, onSectionEdit, onResizeEnd, onMoveGondola, onMoveBlocked, height = 560, fitKey }) {
+function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null, selectedBlockIds = [], tool = "select", readOnly = false, highlightId = null, onSection, onSectionDouble, onBackground, onPoint, onBox, heat = null, onSectionEdit, onResizeEnd, onMoveGondola, onMoveBlocked, height = 560, fitKey }) {
   const wrapRef = useRef(null);
   const [size, setSize] = useState({ w: 800, h: height });
   const [view, setView] = useState({ cx: 0, cy: 0, scale: 0.2 });
@@ -214,6 +214,14 @@ function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null,
               </g>
             );
           })}
+          {highlightId && (() => {
+            const hg = (plan.gondolas || []).find((x) => x.id === highlightId); if (!hg) return null;
+            const fp = gondolaFootprint(hg, 0); const top = Math.max(...fp.map((q) => q[1])); const mx = fp.reduce((n, q) => n + q[0], 0) / fp.length;
+            return (<g style={{ pointerEvents: "none" }} data-testid="fixture-halo">
+              <polygon points={fp.map(([qx, qy]) => `${qx},${-qy}`).join(" ")} fill="rgba(249,115,22,0.22)" stroke="#f97316" strokeWidth={3} vectorEffect="non-scaling-stroke" />
+              {hg.label && <text x={mx} y={-top - 8 * px} fontSize={12 * px} fontWeight="700" textAnchor="middle" fill="#c2410c" stroke="#fff" strokeWidth={3 * px} paintOrder="stroke">{hg.label}</text>}
+            </g>);
+          })()}
           {box && <rect x={Math.min(box.x0, box.x1)} y={-Math.max(box.y0, box.y1)} width={Math.abs(box.x1 - box.x0)} height={Math.abs(box.y1 - box.y0)} fill="rgba(37,99,235,0.12)" stroke="#2563eb" strokeWidth={1.5} strokeDasharray="6 4" vectorEffect="non-scaling-stroke" style={{ pointerEvents: "none" }} />}
           {plan.store && plan.store.widthIn > 0 && (
             <g style={{ pointerEvents: "none" }}>
@@ -311,6 +319,8 @@ function ImportBlueprint({ onSaved, onCancel, storeId }) {
     if (!result) return null;
     try { return blueprintFromImport(result, { name: fileName, include: [...include], overrides: over, fileName }); } catch { return null; }
   }, [result, include, over, fileName]);
+  const [hot, setHot] = useState(null); // the fixture being pointed at in the list or on the drawing
+  const pickOnDrawing = (gid) => { const id = runParentId(gid); setHot(id); if (unmatched.some((o) => o.id === id)) setShowUnmatched(true); setTimeout(() => { const el = document.querySelector(`[data-fixrow="${id}"]`); if (el && el.scrollIntoView) el.scrollIntoView({ block: "nearest" }); }, 0); };
   const previewPlan = useMemo(() => ({ gondolas: preview?.gondolas || [], blocks: [], placements: [] }), [preview]);
 
   const save = async () => {
@@ -366,7 +376,7 @@ function ImportBlueprint({ onSaved, onCancel, storeId }) {
 
           <div className="bg-white border border-slate-200 rounded-lg p-4">
             <h4 className="font-bold text-slate-800 text-sm mb-2">Preview ({preview?.gondolas.length || 0} fixtures will be saved)</h4>
-            <FloorCanvas plan={previewPlan} underlay={preview?.underlay} readOnly height={420} fitKey={result} />
+            <FloorCanvas plan={previewPlan} underlay={preview?.underlay} readOnly height={420} fitKey={result} highlightId={hot} onSection={(gid) => pickOnDrawing(gid)} onBackground={() => setHot(null)} />
           </div>
 
           <div className="bg-white border border-slate-200 rounded-lg p-4">
@@ -379,7 +389,7 @@ function ImportBlueprint({ onSaved, onCancel, storeId }) {
                     const o = over[f.outlineId] || {}; const len = o.lengthIn ?? gondolaLengthIn(f.gondola);
                     const on = include.has(f.outlineId);
                     return (
-                      <tr key={f.outlineId} className={`border-t border-slate-100 ${on ? "" : "opacity-50"}`}>
+                      <tr key={f.outlineId} data-fixrow={f.outlineId} onMouseEnter={() => setHot(f.outlineId)} onFocus={() => setHot(f.outlineId)} className={`border-t border-slate-100 ${on ? "" : "opacity-50"} ${hot === f.outlineId ? "bg-orange-50" : ""}`}>
                         <td className="py-1"><input type="checkbox" checked={on} onChange={(e) => { const n = new Set(include); e.target.checked ? n.add(f.outlineId) : n.delete(f.outlineId); setInclude(n); }} /></td>
                         <td className="pr-2"><input className={inputCls + " !py-0.5 !text-xs"} value={o.label ?? f.gondola.label} onChange={(e) => setOver({ ...over, [f.outlineId]: { ...o, label: e.target.value } })} /></td>
                         <td className="pr-2"><select className={inputCls + " !py-0.5 !text-xs"} value={o.kind || f.gondola.kind} onChange={(e) => setOver({ ...over, [f.outlineId]: { ...o, kind: e.target.value } })}>{GONDOLA_KINDS.map((k) => <option key={k.id} value={k.id}>{KIND_LABEL[k.id] || k.label}</option>)}</select></td>
@@ -401,7 +411,7 @@ function ImportBlueprint({ onSaved, onCancel, storeId }) {
                     {unmatched.map((o) => {
                       const ov = over[o.id] || {}; const on = include.has(o.id);
                       return (
-                        <tr key={o.id} className="border-t border-slate-100">
+                        <tr key={o.id} data-fixrow={o.id} onMouseEnter={() => setHot(o.id)} onFocus={() => setHot(o.id)} className={`border-t border-slate-100 ${hot === o.id ? "bg-orange-50" : ""}`}>
                           <td className="py-1 w-8"><input type="checkbox" checked={on} onChange={(e) => { const n = new Set(include); e.target.checked ? n.add(o.id) : n.delete(o.id); setInclude(n); }} /></td>
                           <td className="pr-2 w-28">{feetLabel(Math.max(o.w, o.h))} × {feetLabel(Math.min(o.w, o.h))}</td>
                           <td className="pr-2"><input placeholder="Name (optional)" className={inputCls + " !py-0.5 !text-xs"} value={ov.label != null ? ov.label : (o.nearText || "")} onChange={(e) => setOver({ ...over, [o.id]: { ...ov, label: e.target.value } })} /></td>

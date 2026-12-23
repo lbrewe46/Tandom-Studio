@@ -1069,7 +1069,7 @@ test("a drawing with angled two-sided gondolas imports as angled gondolas, not b
   // the small boxes across the ends become end caps, square to their gondola, not on top of anything
   const caps = r.fixtures.filter((f) => f.gondola.kind === "endcap"); assert.equal(caps.length, 10);
   assert.ok(caps.every((f) => f.gondola.angle === 150 && f.gondola.sections.length === 1));
-  assert.deepEqual(caps.map((f) => f.label).slice(0, 2), ["G1 end cap near", "G1 end cap far"]);
+  assert.deepEqual(caps.map((f) => f.label).slice(0, 2), ["G1 Cap Front", "G1 Cap Rear"]);
   const all = fp.blueprintFromImport(r, { id: "bp2", name: "y" }).gondolas; const bodies = all.filter((g) => g.kind !== "endcap");
   for (const c of all.filter((g) => g.kind === "endcap")) for (const o of all) if (o !== c) assert.equal(fp.gondolasOverlap(c, o), false, `${c.label} overlaps ${o.label}`);
   // the imported gondola stands exactly where it was drawn
