@@ -2,7 +2,7 @@
 // they never block a plan. Rules can name categories or category groups, and exist at several levels (retailer default,
 // banner, format, store); the most specific level wins.
 import { blockSections } from "./geometry.js";
-import { gondolaById, gondolaRuns, mergeFloorplanSettings } from "./model.js";
+import { gondolaById, gondolaRuns, gondolaFrame, mergeFloorplanSettings } from "./model.js";
 
 export const STRENGTHS = [
   { id: "strongly_prefer", label: "Strongly prefer next to", score: 2 },
@@ -57,13 +57,17 @@ export function ruleFor(rules, groups, catA, catB, scope) {
 
 // ---- who is next to whom ----
 // Same run: blocks that are consecutive along a gondola (or continue onto the next gondola of a block). Facing: blocks on
-// parallel gondolas across an aisle whose extents overlap. Only gondolas at 0/90/180/270 degrees are checked for facing.
+// parallel gondolas across an aisle whose extents overlap. Gondolas turned the same way are compared in their own direction; gondolas turned differently are not compared.
 function gondolaBox(g) {
   const len = g.sections.reduce((n, s) => n + s.widthIn, 0), dep = g.depthIn || 24;
-  const a = ((g.angle || 0) % 360 + 360) % 360;
-  if (a % 90 !== 0) return null;
-  const horizontal = a === 0 || a === 180;
-  return horizontal ? { x0: g.x, x1: g.x + len, y0: g.y, y1: g.y + dep, axis: "x" } : { x0: g.x, x1: g.x + dep, y0: g.y, y1: g.y + len, axis: "y" };
+  const f = gondolaFrame(g);
+  if (f.axis) {
+    const horizontal = f.a === 0 || f.a === 180;
+    return horizontal ? { x0: g.x, x1: g.x + len, y0: g.y, y1: g.y + dep, axis: "x", frame: "grid" } : { x0: g.x, x1: g.x + dep, y0: g.y, y1: g.y + len, axis: "y", frame: "grid" };
+  }
+  // a turned gondola is measured in its own frame: how far along its direction, and how far across it
+  const a0 = g.x * f.u[0] + g.y * f.u[1], c0 = g.x * f.v[0] + g.y * f.v[1];
+  return { x0: a0, x1: a0 + len, y0: c0, y1: c0 + dep, axis: "x", frame: f.a };
 }
 const along = (box) => (box.axis === "x" ? [box.x0, box.x1] : [box.y0, box.y1]);
 const across = (box) => (box.axis === "x" ? [box.y0, box.y1] : [box.x0, box.x1]);
@@ -85,7 +89,7 @@ export function blockNeighbors(plan, settings) {
   for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
     const A = boxes[i], B = boxes[j];
     if (A.g.kind === "endcap" || B.g.kind === "endcap") continue; // end caps are handled below
-    if (A.box.axis !== B.box.axis) continue;
+    if (A.box.axis !== B.box.axis || A.box.frame !== B.box.frame) continue;
     const [a0, a1] = across(A.box), [b0, b1] = across(B.box);
     const gap = Math.max(b0 - a1, a0 - b1);
     if (gap < 0 || gap > s.facingMaxAisleIn) continue;
@@ -105,10 +109,18 @@ export function blockNeighbors(plan, settings) {
     const capOwners = new Set(C.g.sections.map((sec) => owner.get(sec.id)).filter(Boolean));
     if (!capOwners.size) continue;
     for (const R of runs) {
+      // a cap on a turned gondola is itself turned a quarter: measure it in the gondola's own frame
+      let cb = C.box;
+      if (C.box.frame !== R.box.frame) {
+        const hf = gondolaFrame(R.g);
+        if (hf.axis || gondolaFrame(C.g).axis || (((R.g.angle + 90) % 360) !== ((C.g.angle % 360) + 360) % 360)) continue;
+        const ao = C.g.x * hf.u[0] + C.g.y * hf.u[1], co = C.g.x * hf.v[0] + C.g.y * hf.v[1], len = C.g.sections.reduce((n, q) => n + q.widthIn, 0), dep = C.g.depthIn || 24;
+        cb = { x0: ao - dep, x1: ao, y0: co, y1: co + len, axis: "x", frame: R.box.frame };
+      }
       const x = R.box.axis === "x";
       const [runStart, runEnd] = along(R.box);
-      const capAlong = x ? [C.box.x0, C.box.x1] : [C.box.y0, C.box.y1];
-      const capCross = x ? [C.box.y0, C.box.y1] : [C.box.x0, C.box.x1], runCross = across(R.box);
+      const capAlong = x ? [cb.x0, cb.x1] : [cb.y0, cb.y1];
+      const capCross = x ? [cb.y0, cb.y1] : [cb.x0, cb.x1], runCross = across(R.box);
       if (Math.min(capCross[1], runCross[1]) - Math.max(capCross[0], runCross[0]) <= 1) continue; // not across the end of this run
       const secs = R.g.sections;
       const endSec = Math.abs(capAlong[0] - runEnd) <= 6 ? secs[secs.length - 1] : Math.abs(capAlong[1] - runStart) <= 6 ? secs[0] : null;

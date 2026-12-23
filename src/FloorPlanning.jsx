@@ -1,12 +1,12 @@
 // Floor Planning: import the store design team's blueprint (DXF), build category blocks on its sections, place planograms on the blocks.
 // The rules (geometry, allocation, adjacency, access) live in src/lib/floorplan and are tested there; this file is the screens.
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
-import { Plus, Trash2, ArrowLeft, Save, Upload, AlertTriangle, RefreshCw, Check, ZoomIn, ZoomOut, Maximize2, Undo2, Redo2, Printer, X, ChevronDown, ChevronUp, Crosshair, TrendingUp, Download, Lock, Unlock, RotateCw, Move, Copy } from "lucide-react";
+import { Plus, Trash2, ArrowLeft, Save, Upload, AlertTriangle, RefreshCw, Check, ZoomIn, ZoomOut, Maximize2, Undo2, Redo2, Printer, X, ChevronDown, ChevronUp, Crosshair, TrendingUp, Download, Lock, Unlock, RotateCw, Move, Copy, Pencil } from "lucide-react";
 import {
   can, canEditPlan, canApprovePlan, resolveStatuses, feetLabel, GONDOLA_KINDS, BLOCK_LEVELS, ROLE_TAGS, gondolaLengthIn, gondolaById, blockById,
-  linkReport, sizeOptions, syncPlacementsFromLibrary, replacePlacementPlanogram, readBlueprint, parseFixtureLabel, blueprintFromImport, newFloorPlan, underlayPathData, sectionRects, gondolaBox, planBounds, secKey, sectionOwners, sectionsFromSpans,
+  linkReport, sizeOptions, syncPlacementsFromLibrary, replacePlacementPlanogram, readBlueprint, parseFixtureLabel, blueprintFromImport, newFloorPlan, underlayPathData, sectionRects, setStoreSize, placeEntrance, setEntranceDir, rotateStore, rotateUnderlay, replicateGondolaSet, ENTRANCE_DIRS, ENTRANCE_LABEL, gondolaBox, planBounds, secKey, sectionOwners, sectionsFromSpans,
   createBlock, addSectionsToBlock, removeSectionsFromBlock, updateBlock, deleteBlock, addPlacement, removePlacement, unplacePlanogram, freeSpans, planFit, firstFit, placePlanogram, updatePlacement, movePlacement,
-  starterFixtureDoc, addFixture, gondolaSpecFromFixture, fixtureFromGondola, fixtureDifferences, applyFixtureToGondola, entrySectionWidths, entryLengthIn, gondolaRuns, isDoubleSided, runParentId, setGondolaSides, addEndCap, replicateGondola, copyBlockFromPlan, blockSize, blockStats, selectionTotals, effectiveRules, starterDoc, normalizeDoc, neighboursOfBlock, wantedNeighbours, totalsByName, addGondola, removeGondola, updateGondola, setSectionWidth, moveGondola, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, validateFloorPlan, scoreLayout, GROCERY_STARTER_RULES, GROCERY_STARTER_GROUPS,
+  starterFixtureDoc, addFixture, gondolaSpecFromFixture, fixtureFromGondola, fixtureDifferences, applyFixtureToGondola, entrySectionWidths, entryLengthIn, gondolaRuns, isDoubleSided, runParentId, setGondolaSides, addEndCap, replicateGondola, analyzeSelection, analysisToCsv, resizeGondolaEnd, setGondolaAngle, ANGLES, ANGLE_LABEL, gondolaFootprint, gondolaFrame, heatMap, HEAT_MEASURES, refsForAisle, refsForGondola, refsForKind, refsForBlock, refsForRange, refsInBox, copyBlockFromPlan, blockSize, blockStats, selectionTotals, effectiveRules, starterDoc, normalizeDoc, neighboursOfBlock, wantedNeighbours, totalsByName, addGondola, removeGondola, updateGondola, setSectionWidth, moveGondola, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, validateFloorPlan, scoreLayout, GROCERY_STARTER_RULES, GROCERY_STARTER_GROUPS,
 } from "./lib/floorplan/index.js";
 import AdjacencyRules from "./AdjacencyRules.jsx";
 import FixtureLibrary from "./FixtureLibrary.jsx";
@@ -29,19 +29,24 @@ const KIND_LABEL = { gondola: "Gondola", endcap: "End cap", wall: "Wall run", bi
 const fmtFt = (inches) => `${Math.round((inches / 12) * 10) / 10} ft`;
 const todayISO = () => new Date().toISOString().slice(0, 10);
 const ERRORS = {
+  bad_endcap: "An end cap needs a width and a depth of at least 6 inches.", endcap_overlaps: "The end cap would land on another fixture. Make it shallower or move that fixture.",
+  no_gondolas: "Choose at least one gondola.", set_angled: "A set can only be copied when every gondola in it is on the straight grid. Copy angled gondolas one at a time.",
+  bad_store: "A store outline needs a width and a depth of at least 10 feet.", turn_has_content: "Turn the store before placing category blocks or planograms. Remove them first, or start a new floor plan from the turned drawing.",
   name_required: "Give the block a name.", no_sections: "Pick some sections first.", sections_taken: "Some of those sections already belong to another block.", bad_level: "Choose category or department.",
-  bad_copies: "Choose between 1 and 50 copies.", bad_gap: "The gap can't be negative.", bad_direction: "Choose a direction.", copy_overlaps: "A copy would land on another fixture. Use a bigger gap or another direction.",
+  bad_copies: "Choose between 1 and 50 copies.", bad_gap: "The gap can't be negative.", bad_direction: "Choose a direction.", bad_angle: "Choose one of the listed directions.", angled_endcap: "End caps can only be added to gondolas on the grid (left to right, or up and down).", would_overlap: "That would run into another fixture. Shorten it, or move the other fixture first.", copy_overlaps: "A copy would land on another fixture. Use a bigger gap or another direction.",
   gondola_locked: "That gondola is locked. Unlock it first to move, turn or resize it.", sections_in_use: "A category block still covers those sections. Take them off the block first.", keep_one_section: "A gondola keeps at least one section.", unknown_gondola: "That gondola no longer exists.", not_enough_space: "There isn't enough free space there for that planogram. Pick a side with more free sections, or free some up.", unknown_placement: "That planogram is no longer on the plan.", name_taken: "Another fixture already has that name.",
   width_required: "Enter a width greater than zero.", length_required: "Enter a length greater than zero.", unknown_block: "That block no longer exists.",
 };
 
 // ------------------------------------------------------------------------------------------------------------------------------
 // The drawing: pan (drag), zoom (wheel), click sections. Plan coordinates are inches with y up; the screen flips y.
-function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null, selectedBlockIds = [], tool = "select", readOnly = false, onSection, onSectionDouble, onBackground, onPoint, onMoveGondola, onMoveBlocked, height = 560, fitKey }) {
+function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null, selectedBlockIds = [], tool = "select", readOnly = false, onSection, onSectionDouble, onBackground, onPoint, onBox, heat = null, onSectionEdit, onResizeEnd, onMoveGondola, onMoveBlocked, height = 560, fitKey }) {
   const wrapRef = useRef(null);
   const [size, setSize] = useState({ w: 800, h: height });
   const [view, setView] = useState({ cx: 0, cy: 0, scale: 0.2 });
   const drag = useRef(null);
+  const [endPrev, setEndPrev] = useState(null); // { id, deltaIn } while a gondola's end is being dragged
+  const [box, setBox] = useState(null); // rubber band while box-selecting (floor coordinates)
   const [movePrev, setMovePrev] = useState(null); // { id, dx, dy } while a gondola is being dragged
   const paths = useMemo(() => underlayPathData(underlay), [underlay]);
   const owners = useMemo(() => sectionOwners(plan), [plan.blocks]);
@@ -61,13 +66,13 @@ function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null,
   const fit = useCallback(() => {
     const b = planBounds(plan, 48);
     // fit to the fixtures; with none yet, fit to the drawing
-    const u = !(plan.gondolas || []).length && (underlay?.items || []).length ? underlayBounds(underlay) : null;
+    const u = !(plan.gondolas || []).length && !plan.store && (underlay?.items || []).length ? underlayBounds(underlay) : null;
     const box = u || b;
     const w = Math.max(60, box.x1 - box.x0), h = Math.max(60, box.y1 - box.y0);
     setView({ cx: (box.x0 + box.x1) / 2, cy: -(box.y0 + box.y1) / 2, scale: Math.min(size.w / w, size.h / h) * 0.95 });
-  }, [plan.gondolas, underlay, size.w, size.h]);
+  }, [plan.gondolas, plan.store, underlay, size.w, size.h]);
   // fit when a different plan opens or the drawing first arrives
-  useEffect(() => { fit(); }, [fitKey, underlay, (plan.gondolas || []).length === 0]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { fit(); }, [fitKey, underlay, (plan.gondolas || []).length === 0, plan.store?.widthIn, plan.store?.depthIn]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const toWorld = (clientX, clientY) => {
     const r = wrapRef.current.getBoundingClientRect();
@@ -103,6 +108,22 @@ function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null,
       window.addEventListener("pointermove", mvG); window.addEventListener("pointerup", upG);
       return;
     }
+    if (tool === "move" && !readOnly && e.button === 0 && e.target?.dataset?.endgid) {
+      const gid = e.target.dataset.endgid; const g = (plan.gondolas || []).find((x) => x.id === gid); if (!g) return;
+      if (g.locked) { onMoveBlocked?.(g); return; }
+      const fr = gondolaFrame(g); const start = toWorld(e.clientX, e.clientY); let last = 0; wasDrag.current = true;
+      const mvE = (ev) => { const w = toWorld(ev.clientX, ev.clientY); last = (w.x - start.x) * fr.u[0] + (w.y - start.y) * fr.u[1]; setEndPrev({ id: gid, deltaIn: last }); };
+      const upE = () => { window.removeEventListener("pointermove", mvE); window.removeEventListener("pointerup", upE); setEndPrev(null); if (Math.abs(last) > 1) onResizeEnd?.(gid, last); };
+      window.addEventListener("pointermove", mvE); window.addEventListener("pointerup", upE);
+      return;
+    }
+    if (tool === "analyze" && e.shiftKey && e.button === 0 && onBox) {
+      const start = toWorld(e.clientX, e.clientY); let cur = null; wasDrag.current = false;
+      const mvB = (ev) => { const w = toWorld(ev.clientX, ev.clientY); if (Math.abs(w.x - start.x) + Math.abs(w.y - start.y) > 6 / view.scale) { wasDrag.current = true; cur = { x0: start.x, y0: start.y, x1: w.x, y1: w.y }; setBox(cur); } };
+      const upB = () => { window.removeEventListener("pointermove", mvB); window.removeEventListener("pointerup", upB); setBox(null); if (cur) onBox(cur); };
+      window.addEventListener("pointermove", mvB); window.addEventListener("pointerup", upB);
+      return;
+    }
     const d = { x: e.clientX, y: e.clientY, cx: view.cx, cy: view.cy, moved: false };
     drag.current = d; wasDrag.current = false;
     const mv = (ev) => {
@@ -135,7 +156,7 @@ function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null,
 
   return (
     <div className="relative border border-slate-300 rounded-lg bg-white overflow-hidden print-area" style={{ height }}>
-      <div ref={wrapRef} className="w-full h-full select-none" style={{ cursor: tool === "select" ? "grab" : "crosshair", touchAction: "none" }} onPointerDown={down}>
+      <div ref={wrapRef} className="w-full h-full select-none" style={{ cursor: tool === "select" || tool === "analyze" ? "grab" : "crosshair", touchAction: "none" }} onPointerDown={down}>
         <svg width={size.w} height={size.h} viewBox={`${view.cx - vbW / 2} ${view.cy - vbH / 2} ${vbW} ${vbH}`} style={{ display: "block" }}>
           <g fill="none" stroke="#cbd5e1" strokeWidth={1} vectorEffect="non-scaling-stroke">
             {paths.map((p) => <path key={p.layer} d={flipPath(p.d)} stroke="#cbd5e1" strokeWidth={1} vectorEffect="non-scaling-stroke" fill="none" />)}
@@ -147,15 +168,17 @@ function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null,
                 {rs.map((r) => {
                   const key = secKey(g.id, r.idx), ownerId = owners.get(key), owner = ownerId ? blockMap.get(ownerId) : null;
                   const isPicked = picked.has(key), isActive = ownerId && ownerId === activeBlockId, isSel = ownerId && selectedSet.has(ownerId);
+                  const Shape = r.poly ? "polygon" : "rect";
                   return (
-                    <rect key={key} data-sec={key} data-gid={g.id} x={r.x} y={-(r.y + r.h)} width={r.w} height={r.h}
-                      fill={isPicked ? "#fde68a" : owner ? owner.color || "#64748b" : cold ? "#e0f2fe" : "#f1f5f9"} fillOpacity={isPicked ? 0.95 : owner ? 0.62 : 1}
+                    <Shape key={key} data-sec={key} data-gid={g.id} {...(r.poly ? { points: r.poly.map(([px0, py0]) => `${px0},${-py0}`).join(" ") } : { x: r.x, y: -(r.y + r.h), width: r.w, height: r.h })}
+                      fill={isPicked ? "#fde68a" : heat ? (heat.cells.get(key)?.color || "#e2e8f0") : owner ? owner.color || "#64748b" : cold ? "#e0f2fe" : "#f1f5f9"} fillOpacity={isPicked ? 0.95 : heat?.cells.get(key) ? 0.95 : owner ? 0.62 : 1}
                       stroke={isPicked ? "#d97706" : isActive ? "#0f172a" : isSel ? "#1d4ed8" : cold ? "#0284c7" : "#64748b"} strokeWidth={isPicked || isActive ? 2.5 : isSel ? 2 : 1} strokeDasharray={isSel && !isActive ? "5 3" : undefined} vectorEffect="non-scaling-stroke"
                       style={{ cursor: tool === "move" ? (g.locked ? "not-allowed" : "move") : "pointer" }}
                       onClick={(e) => { e.stopPropagation(); if (tool !== "move" && !wasDrag.current) onSection?.(g.id, r.idx, e); }}
-                      onDoubleClick={(e) => { e.stopPropagation(); onSectionDouble?.(g.id, r.idx, e); }}>
-                      <title>{`${g.label || KIND_LABEL[g.kind] || "Gondola"}${g.side ? " · side " + g.side : ""} · section ${r.idx + 1} · ${feetLabel(g.sections[r.idx].widthIn)}${owner ? " · " + owner.name : ""}`}</title>
-                    </rect>
+                      onDoubleClick={(e) => { e.stopPropagation(); onSectionDouble?.(g.id, r.idx, e); }}
+                      onContextMenu={(e) => { if (!onSectionEdit) return; e.preventDefault(); e.stopPropagation(); onSectionEdit(g.id, r.idx); }}>
+                      <title>{`${g.label || KIND_LABEL[g.kind] || "Gondola"}${g.side ? " · side " + g.side : ""} · section ${r.idx + 1} · ${feetLabel(g.sections[r.idx].widthIn)}${owner ? " · " + owner.name : ""}${heat?.cells.get(key) ? " · " + heat.measure.label + ": " + heatText(heat.measure, heat.cells.get(key).value) : ""}`}</title>
+                    </Shape>
                   );
                 })}
                 {g.locked && rs[0] && view.scale * 24 > 8 && <text x={rs[0].x + 3 * px} y={-(rs[0].y + rs[0].h) + 11 * px} fontSize={10 * px} style={{ pointerEvents: "none" }}>🔒</text>}
@@ -177,10 +200,35 @@ function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null,
             const bx = gondolaBox(g);
             return <text key={"gl" + g.id} x={bx.x0} y={-bx.y1 - 4 * px} fontSize={9 * px} fill="#64748b" style={{ pointerEvents: "none" }}>{g.label ? g.label.slice(0, 40) : ""}</text>;
           })}
+          {tool === "move" && !readOnly && (plan.gondolas || []).map((g) => {
+            const fr = gondolaFrame(g); const dep = g.depthIn || 24; const len = g.sections.reduce((n, x) => n + x.widthIn, 0);
+            const unit = g.sections[g.sections.length - 1]?.widthIn || 48; const n = endPrev && endPrev.id === g.id ? Math.round(endPrev.deltaIn / unit) : 0;
+            const hs = 12 * px; const cx = g.x + fr.u[0] * len + fr.v[0] * dep / 2, cy = g.y + fr.u[1] * len + fr.v[1] * dep / 2;
+            const dx = movePrev && movePrev.id === g.id ? movePrev.dx : 0, dy = movePrev && movePrev.id === g.id ? movePrev.dy : 0;
+            const outline = n !== 0 ? gondolaFootprint(g, n * unit).map(([qx, qy]) => `${qx},${-qy}`).join(" ") : null;
+            return (
+              <g key={"eh" + g.id} transform={`translate(${dx} ${-dy})`}>
+                {outline && <polygon points={outline} fill="none" stroke={n > 0 ? "#16a34a" : "#dc2626"} strokeWidth={2} strokeDasharray="6 4" vectorEffect="non-scaling-stroke" style={{ pointerEvents: "none" }} />}
+                <rect data-endgid={g.id} x={cx - hs / 2} y={-cy - hs / 2} width={hs} height={hs} rx={2 * px} fill={g.locked ? "#cbd5e1" : "#fff"} stroke={g.locked ? "#94a3b8" : "#0284c7"} strokeWidth={2} vectorEffect="non-scaling-stroke" style={{ cursor: g.locked ? "not-allowed" : "pointer" }}><title>{g.locked ? "Locked" : "Drag to lengthen or shorten by whole sections"}</title></rect>
+                {n !== 0 && <text x={cx} y={-cy - 12 * px} fontSize={11 * px} fontWeight="700" textAnchor="middle" fill={n > 0 ? "#166534" : "#991b1b"} style={{ pointerEvents: "none" }}>{n > 0 ? `+${n}` : n} section{Math.abs(n) === 1 ? "" : "s"}</text>}
+              </g>
+            );
+          })}
+          {box && <rect x={Math.min(box.x0, box.x1)} y={-Math.max(box.y0, box.y1)} width={Math.abs(box.x1 - box.x0)} height={Math.abs(box.y1 - box.y0)} fill="rgba(37,99,235,0.12)" stroke="#2563eb" strokeWidth={1.5} strokeDasharray="6 4" vectorEffect="non-scaling-stroke" style={{ pointerEvents: "none" }} />}
+          {plan.store && plan.store.widthIn > 0 && (
+            <g style={{ pointerEvents: "none" }}>
+              <rect x={plan.store.x} y={-(plan.store.y + plan.store.depthIn)} width={plan.store.widthIn} height={plan.store.depthIn} fill="none" stroke="#475569" strokeWidth={3} vectorEffect="non-scaling-stroke" />
+              <text x={plan.store.x + plan.store.widthIn / 2} y={-(plan.store.y + plan.store.depthIn) - 6 * px} fontSize={11 * px} textAnchor="middle" fill="#475569">{fmtFt(plan.store.widthIn)}</text>
+              <text transform={`translate(${plan.store.x - 6 * px} ${-(plan.store.y + plan.store.depthIn / 2)}) rotate(-90)`} fontSize={11 * px} textAnchor="middle" fill="#475569">{fmtFt(plan.store.depthIn)}</text>
+            </g>
+          )}
           {plan.entrance && (
             <g style={{ pointerEvents: "none" }}>
-              <polygon points={`${plan.entrance.x},${-plan.entrance.y - 10 * px} ${plan.entrance.x - 9 * px},${-plan.entrance.y + 8 * px} ${plan.entrance.x + 9 * px},${-plan.entrance.y + 8 * px}`} fill="#16a34a" stroke="#fff" strokeWidth={1.5 * px} />
-              <text x={plan.entrance.x} y={-plan.entrance.y + 22 * px} fontSize={10 * px} fontWeight="700" textAnchor="middle" fill="#166534">Entrance</text>
+              {(() => { const d = plan.entrance.dir || "up"; const deg = { up: 0, right: 90, down: 180, left: 270 }[d]; const off = { up: [0, 22], down: [0, -14], left: [30, 4], right: [-30, 4] }[d];
+                return (<>
+                  <polygon transform={`translate(${plan.entrance.x} ${-plan.entrance.y}) rotate(${deg})`} points={`0,${-10 * px} ${-9 * px},${8 * px} ${9 * px},${8 * px}`} fill="#16a34a" stroke="#fff" strokeWidth={1.5 * px} />
+                  <text x={plan.entrance.x + off[0] * px} y={-plan.entrance.y + off[1] * px} fontSize={10 * px} fontWeight="700" textAnchor="middle" fill="#166534">Entrance</text>
+                </>); })()}
             </g>
           )}
           {(plan.flowPath || []).length > 0 && (
@@ -191,13 +239,20 @@ function FloorCanvas({ plan, underlay, picked = new Set(), activeBlockId = null,
           )}
         </svg>
       </div>
+      {heat && (
+        <div className="absolute bottom-2 right-2 bg-white/90 border border-slate-200 rounded px-2 py-1 text-[10px] text-slate-600 no-print" data-testid="heat-legend">
+          <div className="font-semibold">{heat.measure.label}</div>
+          <div className="flex items-center gap-1.5"><span>{heatText(heat.measure, heat.min)}</span><span className="inline-block w-24 h-2 rounded" style={{ background: heat.measure.kind === "sequential" ? "linear-gradient(90deg,#e0f2fe,#0c4a6e)" : "linear-gradient(90deg,#b91c1c,#f1f5f9,#15803d)" }} /><span>{heatText(heat.measure, heat.max)}</span></div>
+          {!heat.cells.size && <div className="text-amber-700">No data for this measure</div>}
+          {heat.cells.size > 0 && <div className="text-slate-400">Grey: no data (empty or new)</div>}
+        </div>)}
       <div className="absolute top-2 right-2 flex flex-col gap-1 no-print">
         <button className={btnCls + " !px-2"} onClick={() => zoomBy(1.4)} title="Zoom in"><ZoomIn size={14} /></button>
         <button className={btnCls + " !px-2"} onClick={() => zoomBy(1 / 1.4)} title="Zoom out"><ZoomOut size={14} /></button>
         <button className={btnCls + " !px-2"} onClick={fit} title="Fit to window"><Maximize2 size={14} /></button>
       </div>
       <div className="absolute bottom-2 left-2 text-[10px] text-slate-500 bg-white/80 rounded px-1.5 py-0.5 no-print">
-        {tool === "entrance" ? "Click where shoppers enter" : tool === "flow" ? "Click along the shopper's route" : readOnly ? "Drag to pan, scroll to zoom" : tool === "move" ? "Drag a gondola to move it (snaps to 6 in) · locked gondolas stay put" : "Click sections to pick them · double-click picks a whole unused gondola · drag to pan · scroll to zoom"}
+        {tool === "entrance" ? "Click where shoppers enter" : tool === "flow" ? "Click along the shopper's route" : readOnly ? "Drag to pan, scroll to zoom" : tool === "analyze" ? "Click sections, shift-click a range, shift-drag a box" : tool === "move" ? "Drag a gondola to move, or drag its square end handle to lengthen or shorten it it (snaps to 6 in) · locked gondolas stay put" : "Click sections to pick them · double-click picks a whole unused gondola · drag to pan · scroll to zoom"}
       </div>
     </div>
   );
@@ -330,7 +385,7 @@ function ImportBlueprint({ onSaved, onCancel, storeId }) {
                         <td className="pr-2"><select className={inputCls + " !py-0.5 !text-xs"} value={o.kind || f.gondola.kind} onChange={(e) => setOver({ ...over, [f.outlineId]: { ...o, kind: e.target.value } })}>{GONDOLA_KINDS.map((k) => <option key={k.id} value={k.id}>{KIND_LABEL[k.id] || k.label}</option>)}</select></td>
                         <td className="pr-2"><input type="number" step="0.5" className={inputCls + " !py-0.5 !text-xs"} value={Math.round((len / 12) * 100) / 100} onChange={(e) => setOver({ ...over, [f.outlineId]: { ...o, lengthIn: Number(e.target.value) * 12 } })} /></td>
                         <td className="pr-2">{f.gondola.sections.length}</td>
-                        <td>{f.notes.filter((n) => n.type === "doors_outline_too_short").map((n, i) => <span key={"d" + i} className="text-amber-700" title="The outline found for this fixture is too short to hold its doors, so 30 inch doors are assumed. Check its length.">{n.doors} doors: outline too short</span>)}{f.notes.filter((n) => n.type === "label_vs_drawing").map((n, i) => <span key={i} className="text-amber-700" title={`The label says ${feetLabel(n.labelIn)} but the outline measures ${feetLabel(n.drawnIn)}. The label's length is used; change it if the drawing is right.`}>label {feetLabel(n.labelIn)} vs drawing {feetLabel(n.drawnIn)}</span>)}</td>
+                        <td>{f.notes.filter((n) => n.type === "angled").map((n, i) => <span key={"a" + i} className="text-slate-500">turned {n.angle}°{n.sides === 2 ? ", two-sided" : ""}</span>)}{f.notes.filter((n) => n.type === "doors_outline_too_short").map((n, i) => <span key={"d" + i} className="text-amber-700" title="The outline found for this fixture is too short to hold its doors, so 30 inch doors are assumed. Check its length.">{n.doors} doors: outline too short</span>)}{f.notes.filter((n) => n.type === "label_vs_drawing").map((n, i) => <span key={i} className="text-amber-700" title={`The label says ${feetLabel(n.labelIn)} but the outline measures ${feetLabel(n.drawnIn)}. The label's length is used; change it if the drawing is right.`}>label {feetLabel(n.labelIn)} vs drawing {feetLabel(n.drawnIn)}</span>)}</td>
                       </tr>
                     );
                   })}
@@ -458,7 +513,7 @@ function PlanList({ rows, stores, user, onOpen, onNew, onDelete, loading, error,
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------
-function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fixDoc, otherPlans = [], onLoadPlan, onFixturesChanged, onBack, onSaved }) {
+function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fixDoc, otherPlans = [], onLoadPlan, performance = null, products = [], onFixturesChanged, onBack, onSaved }) {
   const [plan, setPlanRaw] = useState(initial);
   const [past, setPast] = useState([]);
   const [future, setFuture] = useState([]);
@@ -467,6 +522,11 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fi
   const [isNewRow, setIsNewRow] = useState(!!isNew);
   const [msg, setMsg] = useState(null); // {kind, text}
   const [picked, setPicked] = useState(new Set());
+  const [asel, setAsel] = useState(new Set()); // sections chosen for analysis (any section, built or free)
+  const [weeks, setWeeks] = useState(13);
+  const [overlay, setOverlay] = useState(""); // measure the whole floor is coloured by
+  const lastA = useRef(null);
+  const [editId, setEditId] = useState(null); // gondola the Edit gondola dialog opens on
   const lastPick = useRef(null);
   const [activeId, setActiveId] = useState(null);
   const [selected, setSelected] = useState([]);
@@ -507,6 +567,12 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fi
   const categoryNames = useMemo(() => [...new Set([...(planograms || []).map((p) => p.category).filter(Boolean), ...(plan.blocks || []).map((b) => b.name)])].sort(), [planograms, plan.blocks]);
 
   const onSection = (gid, idx, e) => {
+    if (tool === "analyze") {
+      const key = secKey(gid, idx); const n = new Set(asel);
+      if (e.shiftKey && lastA.current && lastA.current.gid === gid) { for (const r of refsForRange(plan, gid, lastA.current.idx, idx)) n.add(secKey(r.gondolaId, r.idx)); }
+      else if (n.has(key)) n.delete(key); else n.add(key);
+      lastA.current = { gid, idx }; setAsel(n); return;
+    }
     if (tool !== "select") return;
     const key = secKey(gid, idx), ownerId = owners.get(key);
     if (ownerId && !(e.ctrlKey || e.metaKey || e.altKey)) {
@@ -528,10 +594,22 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fi
     g.sections.forEach((_, i) => { if (!owners.has(secKey(gid, i))) n.add(secKey(gid, i)); });
     setPicked(n);
   };
+  const addToAsel = (refs) => setAsel((a) => { const n = new Set(a); for (const r of refs) n.add(secKey(r.gondolaId, r.idx)); return n; });
+  const aRefs = useMemo(() => [...asel].map((k) => { const i = k.lastIndexOf(":"); return { gondolaId: k.slice(0, i), idx: Number(k.slice(i + 1)) }; }).filter((r) => gondolaById(plan, r.gondolaId)), [asel, plan]);
+  const canAnalyze = can(user.role, "floorplan.analyze") && !!performance;
+  const productNames = useMemo(() => new Map((products || []).map((p) => [p.id, p.name || p.description || p.upc || p.id])), [products]);
+  const heat = useMemo(() => {
+    if (!overlay || !canAnalyze || !plan.storeId) return null;
+    const all = gondolaRuns(plan).flatMap((g) => g.sections.map((_, i) => ({ gondolaId: g.id, idx: i })));
+    return heatMap(plan, analyzeSelection(plan, { planograms, perf: performance, productNames, refs: all, weeks }), overlay);
+  }, [overlay, canAnalyze, plan, planograms, performance, productNames, weeks]);
+  const [entDir, setEntDir] = useState("up");
+  const turned = useMemo(() => rotateUnderlay(underlay, plan.underlayTurns || 0), [underlay, plan.underlayTurns]);
+  const doRotate = (turns) => { const r = rotateStore(plan, turns); if (!r.ok) { setMsg({ kind: "err", text: ERRORS[r.error] }); return; } setPlan(r.plan); };
   const onBackground = () => { setPicked(new Set()); setActiveId(null); setSelected([]); };
   const onPoint = (p) => {
     if (!canEdit) return;
-    if (tool === "entrance") { setPlan({ ...plan, entrance: p }); setTool("select"); }
+    if (tool === "entrance") { setPlan({ ...plan, entrance: placeEntrance(plan, p, entDir) }); setTool("select"); }
     else if (tool === "flow") setPlan({ ...plan, flowPath: [...(plan.flowPath || []), p] });
   };
 
@@ -591,8 +669,10 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fi
           {canEdit && <button className={btnPrimary} onClick={save} disabled={saving || !dirty}>{saving ? <RefreshCw size={12} className="animate-spin" /> : <Save size={12} />} {dirty ? "Save" : "Saved"}</button>}
         </div>
       </div>
+      {dialog === "store" && <Dialog title="Store size" onClose={() => setDialog(null)}><StoreSizeForm plan={plan} onApply={(r) => { if (!r.ok) { setMsg({ kind: "err", text: ERRORS[r.error] }); return; } setPlan(r.plan); setDialog(null); }} /></Dialog>}
       {dialog === "gondola" && <Dialog title="Add a gondola" onClose={() => setDialog(null)}><AddGondolaForm plan={plan} apply={apply} fixtures={fixtureList} fixtureSaved={!!fixDoc} onDone={() => setDialog(null)} /></Dialog>}
       {dialog === "copyblock" && <Dialog title="Copy a category block from another floor plan" onClose={() => setDialog(null)} wide><CopyBlockFromPlan plan={plan} apply={apply} otherPlans={otherPlans.filter((r) => r.id !== plan.id)} stores={stores} onLoadPlan={onLoadPlan} pickedRefs={pickedRefs} onCopied={(id) => { setActiveId(id); setDialog(null); }} /></Dialog>}
+      {dialog === "editgondola" && <Dialog title="Edit a gondola" onClose={() => setDialog(null)} wide><EditGondolaDialog plan={plan} apply={apply} fixtures={fixtureList} onSaveFixture={saveAsFixture} startId={editId} onClose={() => setDialog(null)} /></Dialog>}
       {dialog === "planogram" && <Dialog title="Add a planogram to a fixture" onClose={() => setDialog(null)} wide><PlanogramPlacer plan={plan} library={link.library} pickedRefs={pickedRefs} apply={apply} bare onPlaced={(id) => { setActiveId(id); setSelected([id]); setPicked(new Set()); setDialog(null); }} /></Dialog>}
       {msg && <div className={`text-xs rounded border p-2 no-print ${msg.kind === "err" ? "text-red-700 bg-red-50 border-red-200" : "text-green-700 bg-green-50 border-green-200"}`}>{msg.text}</div>}
       {!canEdit && <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded p-2 no-print">{can(user.role, "floorplan.edit") ? `A ${STATUS_STYLE[eff]?.[0] || eff} floor plan can't be edited.` : "You can view this floor plan. Only Floor Planners edit it."}</div>}
@@ -600,14 +680,24 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fi
       <div className="grid lg:grid-cols-[1fr_340px] gap-3">
         <div className="space-y-2">
           <div className="flex items-center gap-2 no-print">
+            {canAnalyze && <button className={`${btnCls} ${tool === "analyze" ? "!bg-sky-50 !border-sky-400" : ""}`} title={plan.storeId ? "Select fixtures or part of a run and analyze the products on them for this store" : "Link this floor plan to a store to analyze it"} disabled={!plan.storeId} onClick={() => setTool(tool === "analyze" ? "select" : "analyze")}><TrendingUp size={12} /> {tool === "analyze" ? "Done analyzing" : "Analyze"}</button>}
+            {canAnalyze && plan.storeId && <select className="border border-slate-300 rounded px-1.5 py-1 text-xs bg-white" value={overlay} onChange={(e) => setOverlay(e.target.value)} title="Colour every section of the floor by how its products sold in this store" aria-label="Colour the floor by"><option value="">Colour floor by…</option>{HEAT_MEASURES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}</select>}
             {canEdit && (
               <>
                 <button className={btnPrimary} onClick={() => setDialog("gondola")}><Plus size={12} /> Add gondola</button>
                 <button className={btnPrimary} onClick={() => setDialog("planogram")}><Plus size={12} /> Add planogram</button>
+                <button className={btnCls} onClick={() => { setEditId(pickedRefs[0] ? runParentId(pickedRefs[0].gondolaId) : null); setDialog("editgondola"); }}><Pencil size={12} /> Edit gondola</button>
                 <button className={btnCls} onClick={() => setDialog("copyblock")}><Copy size={12} /> Copy block from a plan</button>
                 <button className={`${btnCls} ${tool === "move" ? "!bg-amber-50 !border-amber-400" : ""}`} onClick={() => setTool(tool === "move" ? "select" : "move")}><Move size={12} /> {tool === "move" ? "Done moving" : "Move gondolas"}</button>
+                <Menu label="Store">{(close) => (<>
+                  <button className={menuItemCls} onClick={() => { close(); setDialog("store"); }}>{plan.store ? "Change store size…" : "Set store size…"}</button>
+                  <button className={menuItemCls} onClick={() => { close(); doRotate(1); }}>Turn store 90° left</button>
+                  <button className={menuItemCls} onClick={() => { close(); doRotate(-1); }}>Turn store 90° right</button>
+                </>)}</Menu>
                 <Menu label="Entrance and route">{(close) => (<>
                   <button className={menuItemCls} onClick={() => { close(); setTool(tool === "entrance" ? "select" : "entrance"); }}>{plan.entrance ? "Move entrance" : "Mark entrance"}</button>
+                  <div className="px-3 py-1 text-[11px] text-slate-500">Shoppers walk in going{plan.store ? " (set by the wall you click)" : ""}:</div>
+                  <div className="px-3 pb-1 flex gap-1">{ENTRANCE_DIRS.map((d) => <button key={d} className={`${btnCls} !px-2 ${(plan.entrance?.dir || entDir) === d ? "!bg-green-50 !border-green-400" : ""}`} onClick={() => { setEntDir(d); const r = setEntranceDir(plan, d); if (r.ok) setPlan(r.plan); }}>{ENTRANCE_LABEL[d]}</button>)}</div>
                   <button className={menuItemCls} onClick={() => { close(); setTool(tool === "flow" ? "select" : "flow"); }}>{tool === "flow" ? "Done drawing route" : "Draw shopper route"}</button>
                   <button className={menuItemCls} disabled={!(plan.flowPath || []).length} onClick={() => { close(); setPlan({ ...plan, flowPath: plan.flowPath.slice(0, -1) }); }}>Remove last route point</button>
                   <button className={menuItemCls} disabled={!(plan.flowPath || []).length} onClick={() => { close(); setPlan({ ...plan, flowPath: [] }); }}>Clear route</button>
@@ -617,11 +707,12 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fi
             )}
             <span className="ml-auto text-xs text-slate-500">{(plan.gondolas || []).length} gondolas · {fmtFt(totals.totalIn)} of shelf · {fmtFt(totals.unassignedIn)} not yet in a block</span>
           </div>
-          <FloorCanvas onMoveGondola={(id, dx, dy) => apply(moveGondola(plan, id, dx, dy))} onMoveBlocked={() => setMsg({ kind: "err", text: ERRORS.gondola_locked })} plan={plan} underlay={underlay} picked={picked} activeBlockId={activeId} selectedBlockIds={selected} tool={tool} readOnly={!canEdit} onSection={onSection} onSectionDouble={onSectionDouble} onBackground={onBackground} onPoint={onPoint} fitKey={plan.id} height={620} />
+          <FloorCanvas onMoveGondola={(id, dx, dy) => apply(moveGondola(plan, id, dx, dy))} onMoveBlocked={() => setMsg({ kind: "err", text: ERRORS.gondola_locked })} plan={plan} underlay={turned} picked={tool === "analyze" ? asel : picked} heat={heat} onBox={(b) => addToAsel(refsInBox(plan, b))} onSectionEdit={canEdit ? (gid) => { setEditId(runParentId(gid)); setDialog("editgondola"); } : undefined} onResizeEnd={(id, d) => { const r = resizeGondolaEnd(plan, id, d); if (r.ok && !r.changed) return; apply(r); }} activeBlockId={activeId} selectedBlockIds={selected} tool={tool} readOnly={!canEdit} onSection={onSection} onSectionDouble={onSectionDouble} onBackground={onBackground} onPoint={onPoint} fitKey={plan.id} height={620} />
           {(plan.gondolas || []).length === 0 && <div className="text-xs text-slate-500">This plan has no gondolas yet. Use Add gondola above to place one.</div>}
         </div>
 
         <div className="space-y-3 no-print">
+          {tool === "analyze" && canAnalyze && <AnalysisPanel plan={plan} planograms={planograms} performance={performance} products={products} refs={aRefs} weeks={weeks} setWeeks={setWeeks} select={{ add: addToAsel, clear: () => setAsel(new Set()), set: (r) => setAsel(new Set(r.map((x) => secKey(x.gondolaId, x.idx)))) }} onDone={() => setTool("select")} />}
           {canEdit && (
             <div className="bg-white border border-slate-200 rounded-lg p-3">
               <h4 className="font-bold text-slate-800 text-sm mb-1">New category block</h4>
@@ -863,6 +954,75 @@ function CopyBlockFromPlan({ plan, apply, otherPlans, stores, onLoadPlan, picked
   );
 }
 
+const heatText = (m, v) => (v == null || !Number.isFinite(v) ? "–" : m.fmt === "money" ? "$" + Math.round(v).toLocaleString() : m.fmt === "pct" ? Math.round(v) + "%" : m.fmt === "index" ? String(Math.round(v * 100)) : (v >= 0 ? "+" : "") + Math.round(v) + "%");
+const money = (n) => (n == null || !Number.isFinite(n) ? "–" : "$" + Math.round(n).toLocaleString());
+const num1 = (n) => (n == null || !Number.isFinite(n) ? "–" : (Math.round(n * 10) / 10).toLocaleString());
+const trendTxt = (t) => (t == null ? "new" : `${t >= 0 ? "+" : ""}${Math.round(t)}%`);
+// Select part of the floor and see how the products on it performed for this store.
+function AnalysisPanel({ plan, planograms, performance, products, refs, weeks, setWeeks, select, onDone }) {
+  const [gid, setGid] = useState(""); const [kind, setKind] = useState(""); const [blk, setBlk] = useState("");
+  const names = useMemo(() => new Map((products || []).map((p) => [p.id, p.name || p.description || p.upc || p.id])), [products]);
+  const a = useMemo(() => (refs.length ? analyzeSelection(plan, { planograms, perf: performance, productNames: names, refs, weeks }) : null), [plan, planograms, performance, names, refs, weeks]);
+  const kinds = useMemo(() => [...new Set((plan.gondolas || []).map((g) => g.kind || "gondola"))], [plan.gondolas]);
+  const gOpts = (plan.gondolas || []).map((g) => ({ id: g.id, label: g.label || KIND_LABEL[g.kind] || "Gondola", two: isDoubleSided(g) }));
+  const gsel = gid || gOpts[0]?.id || "";
+  const gTwo = gOpts.find((g) => g.id === gsel)?.two;
+  const download = () => { const blob = new Blob([analysisToCsv(a)], { type: "text/csv" }); const url = URL.createObjectURL(blob); const el = document.createElement("a"); el.href = url; el.download = `${plan.name || "floor-plan"}-selection.csv`; el.click(); URL.revokeObjectURL(url); };
+  const t = a?.ok ? a.totals : null;
+  const maxSec = a?.ok ? Math.max(1, ...a.sections.map((s) => s.salesPerFt)) : 1;
+  return (
+    <div className="bg-white border border-sky-200 rounded-lg p-3 space-y-2" data-testid="analysis-panel">
+      <div className="flex items-center justify-between"><h4 className="font-bold text-slate-800 text-sm">Analyze a selection</h4><button className={btnCls + " !py-0.5"} onClick={onDone}>Done</button></div>
+      <p className="text-[11px] text-slate-500">Click sections on the drawing, shift-click to pick a run along a side, shift-drag to draw a box. Or add by choice:</p>
+      <div className="grid grid-cols-[1fr_auto] gap-1.5 items-center text-xs">
+        <select className={inputCls + " !py-0.5 !text-xs"} value={gsel} onChange={(e) => setGid(e.target.value)}>{gOpts.map((g) => <option key={g.id} value={g.id}>{g.label}</option>)}</select>
+        <div className="flex gap-1">
+          {gTwo ? (<><button className={btnCls + " !py-0.5"} onClick={() => select.add(refsForGondola(plan, gsel, "A"))}>Side A</button><button className={btnCls + " !py-0.5"} onClick={() => select.add(refsForGondola(plan, gsel, "B"))}>Side B</button></>) : null}
+          <button className={btnCls + " !py-0.5"} onClick={() => select.add(refsForGondola(plan, gsel, "both"))}>{gTwo ? "Both" : "Add"}</button>
+          <button className={btnCls + " !py-0.5"} title="This gondola and the gondolas facing it across the aisle" onClick={() => select.add(refsForAisle(plan, gsel))}>Aisle</button>
+        </div>
+        <select className={inputCls + " !py-0.5 !text-xs"} value={kind} onChange={(e) => setKind(e.target.value)}><option value="">All of one type…</option>{kinds.map((k) => <option key={k} value={k}>{KIND_LABEL[k] || k}</option>)}</select>
+        <button className={btnCls + " !py-0.5"} disabled={!kind} onClick={() => select.add(refsForKind(plan, kind))}>Add</button>
+        <select className={inputCls + " !py-0.5 !text-xs"} value={blk} onChange={(e) => setBlk(e.target.value)}><option value="">A category block…</option>{(plan.blocks || []).map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}</select>
+        <button className={btnCls + " !py-0.5"} disabled={!blk} onClick={() => select.add(refsForBlock(plan, blk))}>Add</button>
+      </div>
+      <div className="flex items-center gap-2 text-xs">
+        <span className="text-slate-600"><b>{refs.length}</b> section{refs.length === 1 ? "" : "s"} selected</span>
+        <button className="underline text-slate-500 disabled:opacity-40" disabled={!refs.length} onClick={select.clear}>Clear</button>
+        <span className="ml-auto text-slate-500">Last</span>
+        <select className="border border-slate-300 rounded px-1 py-0.5 text-xs" value={weeks} onChange={(e) => setWeeks(Number(e.target.value))}>{[4, 13, 26, 52].map((w) => <option key={w} value={w}>{w} weeks</option>)}</select>
+      </div>
+      {!refs.length && <p className="text-xs text-slate-500">Nothing selected yet.</p>}
+      {a && !a.ok && <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">{a.error === "no_store" ? "This floor plan isn't linked to a store." : "There is no sales data for this store yet."}</p>}
+      {t && (
+        <>
+          <p className="text-[10px] text-slate-400">Weeks ending {a.window.cur.start} to {a.window.cur.end}, compared with the {a.window.weeks} weeks before. Feet are as placed on the floor plan.</p>
+          <div className="grid grid-cols-3 gap-1.5 text-center">
+            {[["Sales", money(t.sales), `${trendTxt(t.trendPct)} vs before`], ["Profit", money(t.profit), `${num1(t.marginPct)}% margin`], ["Space", fmtFt(t.feet * 12), `${num1(t.shareOfSpace * 100)}% of the plan`], ["Sales / ft", money(t.salesPerFt), `plan ${money(a.planSalesPerFt)}`], ["Profit / ft", money(t.profitPerFt), ""], ["Index", t.index == null ? "–" : num1(t.index * 100), "100 = plan average"]].map(([l, v, sub]) => (
+              <div key={l} className="border border-slate-200 rounded p-1.5"><div className="text-[10px] uppercase text-slate-400">{l}</div><div className="text-sm font-bold text-slate-800">{v}</div><div className="text-[10px] text-slate-500">{sub}</div></div>))}
+          </div>
+          {a.emptyFeet > 0 && <p className="text-[11px] text-amber-700">{fmtFt(a.emptyFeet * 12)} of the selection has no planogram on it.</p>}
+          {a.estimate && <p className="text-[11px] text-amber-700">Some figures are estimates: a planogram's sections don't line up with the physical sections, or its width differs from the floor plan, so its sales are shared by width.</p>}
+          {a.unknownPlacements > 0 && <p className="text-[11px] text-amber-700">{a.unknownPlacements} placement{a.unknownPlacements === 1 ? " has" : "s have"} no planogram in the library, so no products.</p>}
+          {a.placements.length > 0 && (
+            <div className="overflow-auto max-h-48"><table className="w-full text-[11px]"><thead><tr className="text-left text-slate-400"><th className="font-semibold">Planogram</th><th className="text-right font-semibold">Feet</th><th className="text-right font-semibold">Sales</th><th className="text-right font-semibold">$/ft</th><th className="text-right font-semibold">Index</th><th className="text-right font-semibold">Trend</th></tr></thead>
+              <tbody>{a.placements.map((p) => (<tr key={p.placementId} className="border-t border-slate-100"><td className="py-0.5 pr-1 truncate max-w-[9rem]" title={`${p.name} · ${p.blockName}`}>{p.name || p.blockName}{p.estimate ? <span className="text-amber-600" title="Estimate"> ~</span> : null}</td><td className="text-right">{num1(p.feet)}</td><td className="text-right">{money(p.sales)}</td><td className="text-right">{money(p.salesPerFt)}</td><td className="text-right">{p.index == null ? "–" : num1(p.index * 100)}</td><td className="text-right">{trendTxt(p.trendPct)}</td></tr>))}</tbody></table></div>)}
+          {a.sections.length > 1 && (
+            <div><div className="text-[10px] font-semibold uppercase text-slate-400 mb-0.5">Sales per foot, section by section</div>
+              <div className="space-y-0.5 max-h-40 overflow-auto">{a.sections.map((s) => (<div key={s.key} className="flex items-center gap-1.5 text-[10px]"><span className="w-24 truncate text-slate-500" title={`${s.label}${s.side ? ` side ${s.side}` : ""} section ${s.idx + 1}`}>{s.label}{s.side ? ` ${s.side}` : ""} · {s.idx + 1}</span><div className="flex-1 bg-slate-100 rounded h-2.5"><div className="h-2.5 rounded bg-sky-500" style={{ width: `${Math.max(1, (s.salesPerFt / maxSec) * 100)}%` }} /></div><span className="w-12 text-right text-slate-600">{money(s.salesPerFt)}</span></div>))}</div></div>)}
+          {(a.best.length > 0 || a.noSales.length > 0) && (
+            <div className="grid grid-cols-2 gap-2 text-[11px]">
+              <div><div className="font-semibold text-slate-500">Best sellers</div>{a.best.map((p) => <div key={p.productId} className="flex justify-between gap-1"><span className="truncate">{p.name}</span><span className="text-slate-500">{money(p.sales)}</span></div>)}</div>
+              <div><div className="font-semibold text-slate-500">Slowest</div>{a.worst.map((p) => <div key={p.productId} className="flex justify-between gap-1"><span className="truncate">{p.name}</span><span className="text-slate-500">{money(p.sales)}</span></div>)}</div>
+              {a.noSales.length > 0 && <div className="col-span-2"><div className="font-semibold text-amber-700">No sales in this period ({a.noSales.length})</div><div className="text-slate-600">{a.noSales.slice(0, 12).map((p) => p.name).join(", ")}{a.noSales.length > 12 ? ", …" : ""}</div></div>}
+            </div>)}
+          <button className={btnCls + " !py-0.5"} onClick={download}><Download size={11} /> Download table (CSV)</button>
+          <p className="text-[10px] text-slate-400">A product's sales are shared across every place it sits on this floor plan, so nothing is counted twice. Index compares sales per foot with the average for the products on this plan.</p>
+        </>)}
+    </div>
+  );
+}
+
 // Floor plan against the planogram library: which planograms are linked, what changed, and what needs resizing (the list that feeds reset drafting).
 function PlanogramLinkPanel({ plan, link, canEdit, apply, onPick }) {
   const [open, setOpen] = useState(true);
@@ -989,11 +1149,136 @@ function BlockDetail({ adjRules = [], adjGroups = {}, plan, block, stat, planogr
   );
 }
 
+// Everything for editing one gondola: lock, turn, sides, sections, replicate, size and position. Used in the Gondolas panel and in the Edit gondola dialog.
+function GondolaEditor({ plan, apply, g, fixtures = [], onSaveFixture }) {
+  const [repOpen, setRepOpen] = useState(false);
+  const [capOpen, setCapOpen] = useState(false);
+  const [cap, setCap] = useState({ end: "far", width: 48, depth: 24 });
+  const [rep, setRep] = useState({ copies: 3, direction: "right", gapFt: 6 });
+  return (
+    <div className="mt-1 space-y-1.5">
+      <div className="flex items-center gap-1.5 flex-wrap">
+        <button className={btnCls + " !py-0.5 " + (g.locked ? "!bg-amber-50 !border-amber-400" : "")} title={g.locked ? "Unlock so it can be moved, turned or resized" : "Lock so it can't be moved, turned or resized"} onClick={() => apply(setGondolaLocked(plan, g.id, !g.locked))}>{g.locked ? <Lock size={11} /> : <Unlock size={11} />} {g.locked ? "Locked" : "Lock"}</button>
+        <button className={btnCls + " !py-0.5"} disabled={g.locked} title="Quarter turn, staying in place" onClick={() => apply(rotateGondola(plan, g.id))}><RotateCw size={11} /> Turn</button>
+        <button className={btnCls + " !py-0.5 " + (isDoubleSided(g) ? "!bg-sky-50 !border-sky-300" : "")} disabled={g.locked} title="Shelving on both sides of the gondola. Each side has its own sections and category blocks." onClick={() => apply(setGondolaSides(plan, g.id, !isDoubleSided(g)))}>{isDoubleSided(g) ? "Two sides" : "One side"}</button>
+        <button className={btnCls + " !py-0.5 " + (capOpen ? "!bg-sky-50 !border-sky-300" : "")} title="Add an end cap across one or both ends" onClick={() => setCapOpen(!capOpen)}><Plus size={11} /> End cap</button>
+        <button className={btnCls + " !py-0.5"} disabled={g.locked} title="Add a section at the far end of side A" onClick={() => apply(addSectionsToGondola(plan, g.id, { count: 1, widthIn: g.sections[g.sections.length - 1]?.widthIn || 48 }))}><Plus size={11} /> Section</button>
+        <button className={btnCls + " !py-0.5"} disabled={g.locked || g.sections.length < 2} title="Remove the last section" onClick={() => apply(removeSectionsFromGondola(plan, g.id, 1))}><Trash2 size={11} /> Section</button>
+        <button className={btnCls + " !py-0.5 " + (repOpen ? "!bg-sky-50 !border-sky-300" : "")} title="Make copies in a row, with a gap between them" onClick={() => setRepOpen(!repOpen)}><Copy size={11} /> Replicate</button>
+        <button className={btnCls + " !py-0.5"} title="Save this gondola's type, sections, depth, height and sides as a library fixture" onClick={() => { const name = window.prompt("Name for the library fixture", g.label || "Fixture"); if (name) onSaveFixture?.(fixtureFromGondola(g, name)); }}>Save as fixture</button>
+        {capOpen && (
+          <div className="w-full flex items-end gap-1.5 flex-wrap bg-sky-50 border border-sky-200 rounded p-1.5" data-testid="endcap-form">
+            <label className="text-[10px] text-slate-500">Which end<select className="border border-slate-300 rounded px-1 py-0.5 text-xs block" value={cap.end} onChange={(e) => setCap({ ...cap, end: e.target.value })}><option value="far">Far end</option><option value="near">Near end</option><option value="both">Both ends</option></select></label>
+            <label className="text-[10px] text-slate-500">Width across (in)<input type="number" min="6" className="w-16 border border-slate-300 rounded px-1 py-0.5 text-xs block" value={cap.width} onChange={(e) => setCap({ ...cap, width: e.target.value })} /></label>
+            <label className="text-[10px] text-slate-500">Depth (in)<input type="number" min="6" className="w-16 border border-slate-300 rounded px-1 py-0.5 text-xs block" value={cap.depth} onChange={(e) => setCap({ ...cap, depth: e.target.value })} /></label>
+            <button className={btnCls + " !py-0.5"} onClick={() => { const r = addEndCap(plan, g.id, { end: cap.end, widthIn: Number(cap.width), depthIn: Number(cap.depth) }); apply(r); if (r.ok) setCapOpen(false); }}>Add end cap</button>
+            <span className="text-[10px] text-slate-500 w-full">Centred across the gondola's width. On a turned gondola the cap turns with it. The far end is the end the sections count toward.</span>
+          </div>
+        )}
+        {repOpen && (
+          <div className="w-full flex items-end gap-1.5 flex-wrap bg-sky-50 border border-sky-200 rounded p-1.5" data-testid="replicate-form">
+            <label className="text-[10px] text-slate-500">Copies<input type="number" min="1" max="50" className="w-14 border border-slate-300 rounded px-1 py-0.5 text-xs block" value={rep.copies} onChange={(e) => setRep({ ...rep, copies: e.target.value })} /></label>
+            <label className="text-[10px] text-slate-500">Direction<select className="border border-slate-300 rounded px-1 py-0.5 text-xs block" value={rep.direction} onChange={(e) => setRep({ ...rep, direction: e.target.value })}><option value="right">To the right</option><option value="left">To the left</option><option value="up">Up</option><option value="down">Down</option></select></label>
+            <label className="text-[10px] text-slate-500">Gap (ft), aisle<input type="number" step="0.5" min="0" className="w-16 border border-slate-300 rounded px-1 py-0.5 text-xs block" value={rep.gapFt} onChange={(e) => setRep({ ...rep, gapFt: e.target.value })} /></label>
+            <button className={btnCls + " !py-0.5"} onClick={() => { const r = replicateGondola(plan, g.id, { copies: rep.copies, direction: rep.direction, gapIn: Number(rep.gapFt) * 12 }); apply(r); if (r.ok) setRepOpen(false); }}>Make copies</button>
+            <span className="text-[10px] text-slate-500 w-full">Copies keep the type, sections, depth, height and sides. They start unlocked and empty (no blocks or planograms).</span>
+          </div>
+        )}
+        {g.locked && <span className="text-[10px] text-amber-700">Locked: position, direction and size are fixed.</span>}
+        {g.fixtureId && (() => { const e = fixtures.find((x) => x.id === g.fixtureId); const d = fixtureDifferences(g, e); return !d.length ? <span className="text-[10px] text-slate-400">From library: {e.name}</span> : d[0].type === "fixture_missing" ? <span className="text-[10px] text-amber-700">Its library fixture was removed.</span> : (
+          <span className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">Differs from library "{e.name}" ({d.map((x) => ({ sections: "sections", depth: "depth", height: "height", kind: "type", sides: "sides" }[x.type])).join(", ")}) <button className="underline ml-1 disabled:opacity-40" disabled={g.locked} onClick={() => apply(applyFixtureToGondola(plan, g.id, e))}>Update from library</button></span>); })()}
+      </div>
+      <div className="grid grid-cols-2 gap-1.5">
+        <input className={inputCls + " !py-0.5 !text-xs col-span-2"} value={g.label} placeholder="Name" onChange={(e) => apply(updateGondola(plan, g.id, { label: e.target.value }))} />
+        <select className={inputCls + " !py-0.5 !text-xs"} value={g.kind} onChange={(e) => apply(updateGondola(plan, g.id, { kind: e.target.value }))}>{GONDOLA_KINDS.map((k) => <option key={k.id} value={k.id}>{KIND_LABEL[k.id] || k.label}</option>)}</select>
+        <select className={inputCls + " !py-0.5 !text-xs"} value={String(g.angle === 270 ? 90 : g.angle || 0)} disabled={g.locked} title="Direction the gondola runs" onChange={(e) => apply(setGondolaAngle(plan, g.id, e.target.value))}>{ANGLES.map((a) => <option key={a} value={a}>{ANGLE_LABEL[a]}</option>)}</select>
+        <label className="text-[10px] text-slate-500">Left edge (ft)<input type="number" step="0.5" disabled={g.locked} className={inputCls + " !py-0.5 !text-xs"} value={Math.round((g.x / 12) * 100) / 100} onChange={(e) => apply(updateGondola(plan, g.id, { x: Number(e.target.value) * 12 }))} /></label>
+        <label className="text-[10px] text-slate-500">Depth (in)<input type="number" step="1" disabled={g.locked} className={inputCls + " !py-0.5 !text-xs"} value={g.depthIn || 24} onChange={(e) => apply(updateGondola(plan, g.id, { depthIn: e.target.value }))} /></label>
+        <label className="text-[10px] text-slate-500">Height (in)<input type="number" step="1" disabled={g.locked} className={inputCls + " !py-0.5 !text-xs"} value={g.heightIn || 66} onChange={(e) => apply(updateGondola(plan, g.id, { heightIn: e.target.value }))} /></label>
+        <label className="text-[10px] text-slate-500">Bottom edge (ft)<input type="number" step="0.5" disabled={g.locked} className={inputCls + " !py-0.5 !text-xs"} value={Math.round((g.y / 12) * 100) / 100} onChange={(e) => apply(updateGondola(plan, g.id, { y: Number(e.target.value) * 12 }))} /></label>
+      </div>
+      {[["", g.sections, g.id], ...(isDoubleSided(g) ? [["B", g.sectionsB, g.id + "~B"]] : [])].map(([tag, list, runId]) => (
+        <div key={runId} className="space-y-1">
+          {isDoubleSided(g) && <div className="flex items-center gap-1.5 text-[10px] font-semibold text-slate-500">Side {tag || "A"} <span className="font-normal text-slate-400">{tag ? "far edge" : "near edge"}</span>
+            <button className="underline font-normal disabled:opacity-40" disabled={g.locked} onClick={() => apply(addSectionsToGondola(plan, runId, { count: 1, widthIn: list[list.length - 1]?.widthIn || 48 }))}>+ section</button>
+            <button className="underline font-normal disabled:opacity-40" disabled={g.locked || list.length < 2} onClick={() => apply(removeSectionsFromGondola(plan, runId, 1))}>− section</button></div>}
+          <div className="flex flex-wrap gap-1">{list.map((s, i) => <label key={s.id} className="flex items-center gap-0.5 text-[10px] text-slate-500">{i + 1}<input type="number" disabled={g.locked} className="w-12 border border-slate-300 rounded px-1 py-0.5 text-xs disabled:bg-slate-50" value={Math.round(s.widthIn * 10) / 10} onChange={(e) => apply(setSectionWidth(plan, runId, i, e.target.value))} /></label>)}</div>
+        </div>))}
+      <div className="text-[10px] text-slate-400">Section widths in inches. A cooler door is a section.</div>
+    </div>
+  );
+}
+
+// Copy a group of gondolas together (a pair of aisles and their end caps), a set-width apart.
+function CopySet({ plan, apply, startId }) {
+  const [open, setOpen] = useState(false);
+  const [ids, setIds] = useState(new Set([startId]));
+  const [rep, setRep] = useState({ copies: 1, direction: "right", gapFt: 8 });
+  const list = (plan.gondolas || []);
+  return (
+    <div className="border-t border-slate-100 pt-1.5">
+      <button className={btnCls + " !py-0.5 " + (open ? "!bg-sky-50 !border-sky-300" : "")} title="Copy several gondolas together as one set" onClick={() => setOpen(!open)}><Copy size={11} /> Copy several gondolas together</button>
+      {open && (
+        <div className="mt-1.5 bg-sky-50 border border-sky-200 rounded p-1.5 space-y-1.5" data-testid="copyset-form">
+          <div className="max-h-32 overflow-auto grid grid-cols-2 gap-x-2">{list.map((x) => <label key={x.id} className="flex items-center gap-1 text-xs text-slate-700"><input type="checkbox" checked={ids.has(x.id)} onChange={(e) => { const n = new Set(ids); e.target.checked ? n.add(x.id) : n.delete(x.id); setIds(n); }} /><span className="truncate">{x.label || KIND_LABEL[x.kind] || "Gondola"}</span></label>)}</div>
+          <div className="flex items-end gap-1.5 flex-wrap">
+            <label className="text-[10px] text-slate-500">Copies<input type="number" min="1" max="50" className="w-14 border border-slate-300 rounded px-1 py-0.5 text-xs block" value={rep.copies} onChange={(e) => setRep({ ...rep, copies: e.target.value })} /></label>
+            <label className="text-[10px] text-slate-500">Direction<select className="border border-slate-300 rounded px-1 py-0.5 text-xs block" value={rep.direction} onChange={(e) => setRep({ ...rep, direction: e.target.value })}><option value="right">To the right</option><option value="left">To the left</option><option value="up">Up the screen</option><option value="down">Down the screen</option></select></label>
+            <label className="text-[10px] text-slate-500">Gap (ft)<input type="number" step="0.5" min="0" className="w-16 border border-slate-300 rounded px-1 py-0.5 text-xs block" value={rep.gapFt} onChange={(e) => setRep({ ...rep, gapFt: e.target.value })} /></label>
+            <button className={btnCls + " !py-0.5"} disabled={!ids.size} onClick={() => { const r = replicateGondolaSet(plan, [...ids], { copies: rep.copies, direction: rep.direction, gapIn: Number(rep.gapFt) * 12 }); apply(r); if (r.ok) setOpen(false); }}>Make copies</button>
+          </div>
+          <span className="text-[10px] text-slate-500">The set is copied as a block: each copy sits one set-width plus the gap from the last. Copies start unlocked and empty.</span>
+        </div>)}
+    </div>
+  );
+}
+
+// Pick a gondola and edit it. Starts on the gondola of a section picked on the drawing, if any.
+function EditGondolaDialog({ plan, apply, fixtures, onSaveFixture, startId, onClose }) {
+  const list = plan.gondolas || [];
+  const [id, setId] = useState(startId && list.some((g) => g.id === startId) ? startId : list[0]?.id || "");
+  const g = list.find((x) => x.id === id) || list[0];
+  if (!g) return <p className="text-xs text-slate-500">This plan has no gondolas yet. Use Add gondola first.</p>;
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center gap-2">
+        <select className={inputCls + " !py-1 !text-sm flex-1"} value={g.id} onChange={(e) => setId(e.target.value)}>{list.map((x) => <option key={x.id} value={x.id}>{x.label || KIND_LABEL[x.kind] || "Gondola"} · {KIND_LABEL[x.kind] || x.kind} · {fmtFt(gondolaLengthIn(x))}{x.locked ? " · locked" : ""}</option>)}</select>
+        <button className={btnCls + " !text-red-700"} disabled={!!g.locked} title={g.locked ? "Unlock it first" : "Remove this gondola and any blocks on it"} onClick={() => { if (window.confirm("Remove this gondola and any blocks on it?")) { const r = removeGondola(plan, g.id); if (apply(r)) { const rest = list.filter((x) => x.id !== g.id); if (rest.length) setId(rest[0].id); else onClose(); } } }}><Trash2 size={12} /> Delete</button>
+      </div>
+      <p className="text-[10px] text-slate-400">Tip: right-click a gondola on the drawing to open it here. Lengthen or shorten one by dragging the square handle at its end (use Move gondolas).</p>
+      <GondolaEditor key={g.id} plan={plan} apply={apply} g={g} fixtures={fixtures} onSaveFixture={onSaveFixture} />
+      <CopySet key={"set" + g.id} plan={plan} apply={apply} startId={g.id} />
+    </div>
+  );
+}
+
+function StoreSizeForm({ plan, onApply }) {
+  const st = plan.store;
+  const [w, setW] = useState(st ? String(Math.round((st.widthIn / 12) * 100) / 100) : "");
+  const [d, setD] = useState(st ? String(Math.round((st.depthIn / 12) * 100) / 100) : "");
+  const [x, setX] = useState(st ? String(Math.round((st.x / 12) * 100) / 100) : "");
+  const [y, setY] = useState(st ? String(Math.round((st.y / 12) * 100) / 100) : "");
+  const num = (v) => (v === "" ? NaN : Number(v));
+  const field = (label, v, set, hint) => (<label className="block text-xs text-slate-600">{label}<input type="number" className={inputCls + " mt-0.5"} value={v} onChange={(e) => set(e.target.value)} placeholder={hint} /></label>);
+  return (
+    <div className="space-y-3 w-96 max-w-full">
+      <p className="text-xs text-slate-600">The outside walls as a rectangle, in feet. Width runs left to right on the screen, depth runs up it. Click the entrance on a wall and it faces inward.</p>
+      <div className="grid grid-cols-2 gap-2">{field("Width (ft)", w, setW, "200")}{field("Depth (ft)", d, setD, "300")}</div>
+      <details className="text-xs text-slate-600"><summary className="cursor-pointer">Position (optional)</summary>
+        <div className="grid grid-cols-2 gap-2 mt-2">{field("Left wall at x (ft)", x, setX, "automatic")}{field("Bottom wall at y (ft)", y, setY, "automatic")}</div>
+        <p className="mt-1 text-slate-500">Left empty, the outline starts at the bottom left of the fixtures, or at 0,0 on an empty plan.</p>
+      </details>
+      <div className="flex gap-2 justify-end">
+        {st && <button className={btnCls} onClick={() => onApply(setStoreSize(plan, {}))}>Remove outline</button>}
+        <button className={btnPrimary} disabled={!(num(w) > 0 && num(d) > 0)} onClick={() => onApply(setStoreSize(plan, { widthIn: num(w) * 12, depthIn: num(d) * 12, x: x === "" ? undefined : num(x) * 12, y: y === "" ? undefined : num(y) * 12 }))}>Set size</button>
+      </div>
+    </div>
+  );
+}
+
 function GondolaPanel({ plan, apply, fixtures = [], onSaveFixture }) {
   const [open, setOpen] = useState(false);
   const [expanded, setExpanded] = useState(null);
-  const [repFor, setRepFor] = useState(null);
-  const [rep, setRep] = useState({ copies: 3, direction: "right", gapFt: 6 });
   return (
     <div className="bg-white border border-slate-200 rounded-lg p-3">
       <button className="w-full flex items-center justify-between font-bold text-slate-800 text-sm" onClick={() => setOpen(!open)}>Gondolas ({(plan.gondolas || []).length}) {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}</button>
@@ -1004,47 +1289,7 @@ function GondolaPanel({ plan, apply, fixtures = [], onSaveFixture }) {
               <div key={g.id} className="text-xs border-t border-slate-100 py-1">
                 <div className="flex items-center gap-2"><button className="flex-1 text-left truncate" onClick={() => setExpanded(expanded === g.id ? null : g.id)}>{g.label || KIND_LABEL[g.kind] || "Gondola"} <span className="text-slate-400">{KIND_LABEL[g.kind]} · {isDoubleSided(g) ? `${g.sections.length} + ${g.sectionsB.length} sections, 2 sides` : `${g.sections.length} sections`}</span></button><span className="text-slate-500">{fmtFt(gondolaLengthIn(g))}</span><button className="text-slate-400 hover:text-red-600" onClick={() => window.confirm("Remove this gondola and any blocks on it?") && apply(removeGondola(plan, g.id))}><Trash2 size={12} /></button></div>
                 {expanded === g.id && (
-                  <div className="mt-1 space-y-1.5">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <button className={btnCls + " !py-0.5 " + (g.locked ? "!bg-amber-50 !border-amber-400" : "")} title={g.locked ? "Unlock so it can be moved, turned or resized" : "Lock so it can't be moved, turned or resized"} onClick={() => apply(setGondolaLocked(plan, g.id, !g.locked))}>{g.locked ? <Lock size={11} /> : <Unlock size={11} />} {g.locked ? "Locked" : "Lock"}</button>
-                      <button className={btnCls + " !py-0.5"} disabled={g.locked} title="Quarter turn, staying in place" onClick={() => apply(rotateGondola(plan, g.id))}><RotateCw size={11} /> Turn</button>
-                      <button className={btnCls + " !py-0.5 " + (isDoubleSided(g) ? "!bg-sky-50 !border-sky-300" : "")} disabled={g.locked} title="Shelving on both sides of the gondola. Each side has its own sections and category blocks." onClick={() => apply(setGondolaSides(plan, g.id, !isDoubleSided(g)))}>{isDoubleSided(g) ? "Two sides" : "One side"}</button>
-                      <button className={btnCls + " !py-0.5"} title="Add an end cap across the far end" onClick={() => apply(addEndCap(plan, g.id, { end: "far" }))}><Plus size={11} /> End cap</button>
-                      <button className={btnCls + " !py-0.5"} disabled={g.locked} title="Add a section at the far end of side A" onClick={() => apply(addSectionsToGondola(plan, g.id, { count: 1, widthIn: g.sections[g.sections.length - 1]?.widthIn || 48 }))}><Plus size={11} /> Section</button>
-                      <button className={btnCls + " !py-0.5"} disabled={g.locked || g.sections.length < 2} title="Remove the last section" onClick={() => apply(removeSectionsFromGondola(plan, g.id, 1))}><Trash2 size={11} /> Section</button>
-                      <button className={btnCls + " !py-0.5 " + (repFor === g.id ? "!bg-sky-50 !border-sky-300" : "")} title="Make copies in a row, with a gap between them" onClick={() => setRepFor(repFor === g.id ? null : g.id)}><Copy size={11} /> Replicate</button>
-                      <button className={btnCls + " !py-0.5"} title="Save this gondola's type, sections, depth, height and sides as a library fixture" onClick={() => { const name = window.prompt("Name for the library fixture", g.label || "Fixture"); if (name) onSaveFixture?.(fixtureFromGondola(g, name)); }}>Save as fixture</button>
-                      {repFor === g.id && (
-                        <div className="w-full flex items-end gap-1.5 flex-wrap bg-sky-50 border border-sky-200 rounded p-1.5" data-testid="replicate-form">
-                          <label className="text-[10px] text-slate-500">Copies<input type="number" min="1" max="50" className="w-14 border border-slate-300 rounded px-1 py-0.5 text-xs block" value={rep.copies} onChange={(e) => setRep({ ...rep, copies: e.target.value })} /></label>
-                          <label className="text-[10px] text-slate-500">Direction<select className="border border-slate-300 rounded px-1 py-0.5 text-xs block" value={rep.direction} onChange={(e) => setRep({ ...rep, direction: e.target.value })}><option value="right">To the right</option><option value="left">To the left</option><option value="up">Up</option><option value="down">Down</option></select></label>
-                          <label className="text-[10px] text-slate-500">Gap (ft), aisle<input type="number" step="0.5" min="0" className="w-16 border border-slate-300 rounded px-1 py-0.5 text-xs block" value={rep.gapFt} onChange={(e) => setRep({ ...rep, gapFt: e.target.value })} /></label>
-                          <button className={btnCls + " !py-0.5"} onClick={() => { const r = replicateGondola(plan, g.id, { copies: rep.copies, direction: rep.direction, gapIn: Number(rep.gapFt) * 12 }); apply(r); if (r.ok) setRepFor(null); }}>Make copies</button>
-                          <span className="text-[10px] text-slate-500 w-full">Copies keep the type, sections, depth, height and sides. They start unlocked and empty (no blocks or planograms).</span>
-                        </div>
-                      )}
-                      {g.locked && <span className="text-[10px] text-amber-700">Locked: position, direction and size are fixed.</span>}
-                      {g.fixtureId && (() => { const e = fixtures.find((x) => x.id === g.fixtureId); const d = fixtureDifferences(g, e); return !d.length ? <span className="text-[10px] text-slate-400">From library: {e.name}</span> : d[0].type === "fixture_missing" ? <span className="text-[10px] text-amber-700">Its library fixture was removed.</span> : (
-                        <span className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">Differs from library "{e.name}" ({d.map((x) => ({ sections: "sections", depth: "depth", height: "height", kind: "type", sides: "sides" }[x.type])).join(", ")}) <button className="underline ml-1 disabled:opacity-40" disabled={g.locked} onClick={() => apply(applyFixtureToGondola(plan, g.id, e))}>Update from library</button></span>); })()}
-                    </div>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <input className={inputCls + " !py-0.5 !text-xs col-span-2"} value={g.label} placeholder="Name" onChange={(e) => apply(updateGondola(plan, g.id, { label: e.target.value }))} />
-                      <select className={inputCls + " !py-0.5 !text-xs"} value={g.kind} onChange={(e) => apply(updateGondola(plan, g.id, { kind: e.target.value }))}>{GONDOLA_KINDS.map((k) => <option key={k.id} value={k.id}>{KIND_LABEL[k.id] || k.label}</option>)}</select>
-                      <select className={inputCls + " !py-0.5 !text-xs"} value={g.angle === 90 ? "90" : "0"} disabled={g.locked} onChange={(e) => apply(updateGondola(plan, g.id, { angle: e.target.value }))}><option value="0">Runs left to right</option><option value="90">Runs up and down</option></select>
-                      <label className="text-[10px] text-slate-500">Left edge (ft)<input type="number" step="0.5" disabled={g.locked} className={inputCls + " !py-0.5 !text-xs"} value={Math.round((g.x / 12) * 100) / 100} onChange={(e) => apply(updateGondola(plan, g.id, { x: Number(e.target.value) * 12 }))} /></label>
-                      <label className="text-[10px] text-slate-500">Depth (in)<input type="number" step="1" disabled={g.locked} className={inputCls + " !py-0.5 !text-xs"} value={g.depthIn || 24} onChange={(e) => apply(updateGondola(plan, g.id, { depthIn: e.target.value }))} /></label>
-                      <label className="text-[10px] text-slate-500">Height (in)<input type="number" step="1" disabled={g.locked} className={inputCls + " !py-0.5 !text-xs"} value={g.heightIn || 66} onChange={(e) => apply(updateGondola(plan, g.id, { heightIn: e.target.value }))} /></label>
-                      <label className="text-[10px] text-slate-500">Bottom edge (ft)<input type="number" step="0.5" disabled={g.locked} className={inputCls + " !py-0.5 !text-xs"} value={Math.round((g.y / 12) * 100) / 100} onChange={(e) => apply(updateGondola(plan, g.id, { y: Number(e.target.value) * 12 }))} /></label>
-                    </div>
-                    {[["", g.sections, g.id], ...(isDoubleSided(g) ? [["B", g.sectionsB, g.id + "~B"]] : [])].map(([tag, list, runId]) => (
-                      <div key={runId} className="space-y-1">
-                        {isDoubleSided(g) && <div className="flex items-center gap-1.5 text-[10px] font-semibold text-slate-500">Side {tag || "A"} <span className="font-normal text-slate-400">{tag ? "far edge" : "near edge"}</span>
-                          <button className="underline font-normal disabled:opacity-40" disabled={g.locked} onClick={() => apply(addSectionsToGondola(plan, runId, { count: 1, widthIn: list[list.length - 1]?.widthIn || 48 }))}>+ section</button>
-                          <button className="underline font-normal disabled:opacity-40" disabled={g.locked || list.length < 2} onClick={() => apply(removeSectionsFromGondola(plan, runId, 1))}>− section</button></div>}
-                        <div className="flex flex-wrap gap-1">{list.map((s, i) => <label key={s.id} className="flex items-center gap-0.5 text-[10px] text-slate-500">{i + 1}<input type="number" disabled={g.locked} className="w-12 border border-slate-300 rounded px-1 py-0.5 text-xs disabled:bg-slate-50" value={Math.round(s.widthIn * 10) / 10} onChange={(e) => apply(setSectionWidth(plan, runId, i, e.target.value))} /></label>)}</div>
-                      </div>))}
-                    <div className="text-[10px] text-slate-400">Section widths in inches. A cooler door is a section.</div>
-                  </div>
+                  <GondolaEditor plan={plan} apply={apply} g={g} fixtures={fixtures} onSaveFixture={onSaveFixture} />
                 )}
               </div>
             ))}
@@ -1073,7 +1318,7 @@ function AddGondolaForm({ plan, apply, fixtures = [], fixtureSaved = false, onDo
           <div className="border-t border-slate-100 pt-2 grid grid-cols-2 gap-2">
             <input className={inputCls + " col-span-2"} placeholder="Name (e.g. Aisle 4)" value={f.label} onChange={(e) => setF({ ...f, label: e.target.value })} />
             <select className={inputCls} value={f.kind} onChange={(e) => setF({ ...f, kind: e.target.value })}>{GONDOLA_KINDS.map((k) => <option key={k.id} value={k.id}>{KIND_LABEL[k.id] || k.label}</option>)}</select>
-            <select className={inputCls} value={f.angle} onChange={(e) => setF({ ...f, angle: e.target.value })}><option value="0">Runs left to right</option><option value="90">Runs up and down</option></select>
+            <select className={inputCls} value={f.angle} onChange={(e) => setF({ ...f, angle: e.target.value })}>{ANGLES.map((a) => <option key={a} value={a}>{a === 0 ? "Runs left to right" : a === 90 ? "Runs up and down" : ANGLE_LABEL[a]}</option>)}</select>
             <input type="number" className={inputCls} placeholder="Length (ft)" value={f.ft} onChange={(e) => setF({ ...f, ft: e.target.value })} />
             <input type="number" className={inputCls} placeholder="Section (ft)" value={f.sectionFt} onChange={(e) => setF({ ...f, sectionFt: e.target.value })} />
             <label className="col-span-2 flex items-center gap-2 text-xs text-slate-600"><input type="checkbox" checked={!!f.double} onChange={(e) => setF({ ...f, double: e.target.checked })} /> Shelving on both sides</label>
@@ -1084,7 +1329,7 @@ function AddGondolaForm({ plan, apply, fixtures = [], fixtureSaved = false, onDo
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------
-export default function FloorPlanningModule({ role, userId, stores = [], planograms = [] }) {
+export default function FloorPlanningModule({ role, userId, stores = [], planograms = [], performance = null, products = [] }) {
   const user = useMemo(() => ({ role, id: userId }), [role, userId]);
   const [view, setView] = useState("list"); // list | new | editor | rules
   const [fixDoc, setFixDoc] = useState(null); // saved fixture library (null: none saved yet, starter fixtures are offered)
@@ -1131,7 +1376,7 @@ export default function FloorPlanningModule({ role, userId, stores = [], planogr
       {view === "fixtures" && <FixtureLibrary role={role} userId={userId} onBack={() => setView("list")} onChanged={setFixDoc} />}
       {view === "rules" && <AdjacencyRules role={role} userId={userId} stores={stores} onBack={() => setView("list")} onChanged={setAdjDoc} />}
       {view === "new" && <NewPlanFlow stores={stores} blueprints={blueprints} onCreate={create} onCancel={() => setView("list")} />}
-      {view === "editor" && opened && <Editor key={opened.plan.id} initial={opened.plan} isNew={opened.isNew} underlay={opened.underlay} user={user} stores={stores} planograms={planograms} adjDoc={adjDoc} fixDoc={fixDoc} otherPlans={rows} onLoadPlan={loadFloorPlan} onFixturesChanged={setFixDoc} onBack={() => { setView("list"); setOpened(null); reload(); }} onSaved={() => reload()} />}
+      {view === "editor" && opened && <Editor key={opened.plan.id} initial={opened.plan} isNew={opened.isNew} underlay={opened.underlay} user={user} stores={stores} planograms={planograms} adjDoc={adjDoc} fixDoc={fixDoc} otherPlans={rows} onLoadPlan={loadFloorPlan} performance={performance} products={products} onFixturesChanged={setFixDoc} onBack={() => { setView("list"); setOpened(null); reload(); }} onSaved={() => reload()} />}
     </div>
   );
 }

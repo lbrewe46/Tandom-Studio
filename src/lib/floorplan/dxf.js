@@ -1,7 +1,8 @@
 // Reads an ASCII DXF (what the store design team exports from Revit/AutoCAD) into flat line work and text,
 // expanding block references, and turns fixture line work into outlines the importer can match to labels.
 // Pure JavaScript: runs in the browser and in Node tests. DWG (binary) is not supported.
-import { matchLabels, parseFixtureLabel, gondolaFromOutline } from "./blueprint.js";
+import { makeGondola, gondolaFrame, gondolaLengthIn } from "./model.js";
+import { matchLabels, parseFixtureLabel, gondolaFromOutline, gondolaFromAngled } from "./blueprint.js";
 
 const num = (v, d = 0) => { const n = parseFloat(v); return Number.isFinite(n) ? n : d; };
 const first = (rec, code, d) => { for (const [c, v] of rec) if (c === code) return v; return d; };
@@ -134,6 +135,28 @@ export function headerUnits(parsed) {
   return INSUNITS[code] || null; // null = "unitless": the file does not say
 }
 
+
+// A drawn shape that is not square to the grid: the direction its longest edges run (degrees, 0 to 180), and its size in that direction.
+// Returns null for shapes on the grid, which keep the simple box. u runs along the shape's length, v across it (counter-clockwise from u);
+// a0..a1 and c0..c1 are where the shape lies along u and v, so its origin corner is a0*u + c0*v.
+function orientOf(g) {
+  if (!g.edges || !g.edges.length) return null;
+  const bins = new Map();
+  for (const [dx, dy] of g.edges) { const L = Math.hypot(dx, dy); if (L < 1e-9) continue; const k = Math.round((((Math.atan2(dy, dx) * 180) / Math.PI) % 180 + 180) % 180 * 2) / 2; bins.set(k % 180, (bins.get(k % 180) || 0) + L); }
+  let best = null; for (const [k, L] of bins) if (!best || L > best.L) best = { k, L };
+  if (!best) return null;
+  const off = best.k % 90; if (Math.min(off, 90 - off) < 0.75) return null;
+  const fit = (angle) => {
+    const r = (angle * Math.PI) / 180, u = [Math.cos(r), Math.sin(r)], v = [-Math.sin(r), Math.cos(r)];
+    let a0 = Infinity, a1 = -Infinity, c0 = Infinity, c1 = -Infinity;
+    for (const [x, y] of g.pts) { const a = x * u[0] + y * u[1], c = x * v[0] + y * v[1]; a0 = Math.min(a0, a); a1 = Math.max(a1, a); c0 = Math.min(c0, c); c1 = Math.max(c1, c); }
+    return { angle, ux: u[0], uy: u[1], a0, a1, c0, c1, len: a1 - a0, dep: c1 - c0 };
+  };
+  let o = fit(best.k);
+  if (o.len < o.dep) o = fit((best.k + 90) % 180); // the longer side defines the direction
+  return o;
+}
+
 // ---------- outlines ----------
 // Fixtures in real drawings are often loose lines, not closed shapes. Join segments that touch into groups; each group's
 // bounding box is one candidate outline. Closed polylines are their own group.
@@ -141,7 +164,7 @@ export function outlinesFromSegments(segs, { snap = 0.6, minLong = 6, minShort =
   const groups = [];
   const items = [];
   for (const s of segs) {
-    if (s.closed || s.pts.length > 2) groups.push({ pts: s.pts, n: 1 });
+    if (s.closed || s.pts.length > 2) groups.push({ pts: s.pts, n: 1, edges: s.pts.map((p, i) => (i + 1 < s.pts.length ? [s.pts[i + 1][0] - p[0], s.pts[i + 1][1] - p[1]] : s.closed ? [s.pts[0][0] - p[0], s.pts[0][1] - p[1]] : null)).filter(Boolean) });
     else items.push(s);
   }
   // union-find over line endpoints on a snapped grid
@@ -160,7 +183,7 @@ export function outlinesFromSegments(segs, { snap = 0.6, minLong = 6, minShort =
     }
   });
   const comp = new Map();
-  items.forEach((s, i) => { const r = find(i); (comp.get(r) || comp.set(r, { pts: [], n: 0 }).get(r)).pts.push(...s.pts); comp.get(r).n++; (comp.get(r).layers = comp.get(r).layers || []).push(s.layer); });
+  items.forEach((s, i) => { const r = find(i); (comp.get(r) || comp.set(r, { pts: [], n: 0, edges: [] }).get(r)).pts.push(...s.pts); comp.get(r).n++; if (s.pts.length >= 2) comp.get(r).edges.push([s.pts[1][0] - s.pts[0][0], s.pts[1][1] - s.pts[0][1]]); (comp.get(r).layers = comp.get(r).layers || []).push(s.layer); });
   groups.push(...comp.values());
   const out = [];
   for (const g of groups) {
@@ -169,9 +192,42 @@ export function outlinesFromSegments(segs, { snap = 0.6, minLong = 6, minShort =
     const w = x1 - x0, h = y1 - y0;
     if (Math.max(w, h) < minLong || Math.min(w, h) < minShort) continue;
     const ls = g.layers || []; const layer = ls.sort((a, b) => ls.filter((v) => v === b).length - ls.filter((v) => v === a).length)[0] || null;
-    out.push({ x0, y0, x1, y1, w, h, parts: g.n, layer });
+    out.push({ x0, y0, x1, y1, w, h, parts: g.n, layer, orient: orientOf(g) });
   }
   return out;
+}
+
+
+// Angled outlines: thin tick marks and centre lines are dropped; two long outlines side by side (the two faces of one gondola) become one.
+export function mergeAngled(outlines) {
+  const keep = [], sides = [];
+  for (const o of outlines) {
+    const q = o.orient;
+    if (!q) { keep.push(o); continue; }
+    if (q.dep < 3) continue; // a tick mark or a line
+    (q.len >= 48 && q.dep >= 8 ? sides : keep).push(o);
+  }
+  const used = new Set(), out = [];
+  const near = (a, b) => Math.abs(a - b) < 6;
+  for (let i = 0; i < sides.length; i++) {
+    if (used.has(i)) continue;
+    let mate = -1;
+    for (let j = i + 1; j < sides.length && mate < 0; j++) {
+      if (used.has(j)) continue;
+      const a = sides[i].orient, b = sides[j].orient;
+      if (Math.abs(a.angle - b.angle) > 1 || !near(a.len, b.len) || !near(a.a0, b.a0)) continue;
+      if (near(a.c1, b.c0) || near(b.c1, a.c0)) mate = j;
+    }
+    if (mate < 0) { out.push(sides[i]); continue; }
+    used.add(mate);
+    const a = sides[i].orient, b = sides[mate].orient;
+    const q = { ...a, a0: Math.min(a.a0, b.a0), a1: Math.max(a.a1, b.a1), c0: Math.min(a.c0, b.c0), c1: Math.max(a.c1, b.c1) };
+    q.len = q.a1 - q.a0; q.dep = q.c1 - q.c0;
+    const pts = [[q.a0, q.c0], [q.a1, q.c0], [q.a1, q.c1], [q.a0, q.c1]].map(([aa, cc]) => [aa * q.ux - cc * q.uy, aa * q.uy + cc * q.ux]);
+    out.push({ ...sides[i], orient: q, double: true, x0: Math.min(...pts.map((p) => p[0])), x1: Math.max(...pts.map((p) => p[0])), y0: Math.min(...pts.map((p) => p[1])), y1: Math.max(...pts.map((p) => p[1])), w: 0, h: 0, parts: sides[i].parts + sides[mate].parts });
+    const L = out[out.length - 1]; L.w = L.x1 - L.x0; L.h = L.y1 - L.y0;
+  }
+  return [...keep, ...out];
 }
 
 // Compare the length written in each label with the drawn long side of the outline it was matched to, to work out the drawing's units.
@@ -199,7 +255,7 @@ export function inferUnits(matched) {
 // A label counts as a fixture label when it gives a length, a door count, or at least a recognisable fixture type.
 export const isFixtureLabel = (p) => !!p && !!(p.lengthIn || p.doors || p.kind);
 const layerKind = (l) => (/freezer/i.test(l || "") ? "freezer" : /cooler|refrig|dairy/i.test(l || "") ? "cooler" : null);
-const scaleBox = (o, f) => ({ ...o, x0: o.x0 * f, y0: o.y0 * f, x1: o.x1 * f, y1: o.y1 * f, w: o.w * f, h: o.h * f });
+const scaleBox = (o, f) => ({ ...o, x0: o.x0 * f, y0: o.y0 * f, x1: o.x1 * f, y1: o.y1 * f, w: o.w * f, h: o.h * f, ...(o.orient ? { orient: { ...o.orient, a0: o.orient.a0 * f, a1: o.orient.a1 * f, c0: o.orient.c0 * f, c1: o.orient.c1 * f, len: o.orient.len * f, dep: o.orient.dep * f } } : {}) });
 
 // readBlueprint(text, options) -> everything the confirm step shows. All geometry in the result is in INCHES.
 //   options.fixtureLayers: layers (full names) to take fixture outlines from; default = suggested by layer name
@@ -245,7 +301,7 @@ export function readBlueprint(text, options = {}) {
     raw.length = 0; re.forEach((o, i) => { o.id = `o${i + 1}`; raw.push(o); });
   }
   // Pass 2: everything in inches.
-  const outlines = raw.map((o) => scaleBox(o, factor)).filter((o) => Math.max(o.w, o.h) <= 1800); // anything over 150 ft is a wall or a frame, not a fixture
+  const outlines = mergeAngled(raw.map((o) => scaleBox(o, factor))).filter((o) => Math.max(o.w, o.h) <= 1800); // anything over 150 ft is a wall or a frame, not a fixture
   const labelsIn = labels.map((l) => ({ ...l, x: l.x * factor, y: l.y * factor }));
   const m2 = matchLabels(outlines, labelsIn, { maxDistIn: 90 });
   const byId = Object.fromEntries(outlines.map((o) => [o.id, o]));
@@ -257,18 +313,64 @@ export function readBlueprint(text, options = {}) {
     o.nearText = best;
     o.layerKind = layerKind(o.layer);
   }
+  // angled fixtures are recognised by their own outline: the drawn direction and size are the truth, and the nearest text names them
+  const angledIds = new Set();
+  const angledFixtures = [];
+  for (const id of [...m2.unmatchedOutlines]) {
+    const o = byId[id]; if (!o.orient || o.orient.len < 48) continue;
+    const q = o.orient;
+    // where a text lies in the gondola's own frame: along its length (a) and across it (c)
+    const inFrame = (t) => ({ t, a: t.x * q.ux + t.y * q.uy, c: -t.x * q.uy + t.y * q.ux });
+    const beside = allTexts.map(inFrame).filter(({ a, c }) => a > q.a0 - 48 && a < q.a1 + 48 && c > q.c0 - 30 && c < q.c1 + 30);
+    const tagged = (beside.filter(({ t }) => /^G\d+$/i.test(t.text)).sort((x, y) => Math.abs(x.c - (q.c0 + q.c1) / 2) - Math.abs(y.c - (q.c0 + q.c1) / 2))[0] || {}).t || null;
+    const sideTexts = beside.filter(({ t }) => /^[LR]:/i.test(t.text)).sort((x, y) => x.t.text.localeCompare(y.t.text)).map(({ t }) => t.text.replace(/^[LR]:\s*/i, ""));
+    const depts = sideTexts.join(" / ");
+    const label = [tagged ? tagged.text : null, depts || o.nearText || null].filter(Boolean).join(" ");
+    const kind = layerKind(o.layer) || "gondola";
+    const g = gondolaFromAngled(o, { label, kind, doubleSided: !!o.double });
+    angledIds.add(id);
+    angledFixtures.push({ outlineId: id, label, parsed: null, gondola: g, notes: [{ type: "angled", angle: o.orient.angle, sides: o.double ? 2 : 1 }], distIn: 0 });
+  }
+  // a small angled box square across the end of an angled gondola is that gondola's end cap
+  const hosts = angledFixtures.filter((f) => f.gondola.angle % 90 !== 0 && f.gondola.kind !== "endcap").map((f) => f.gondola);
+  for (const id of [...m2.unmatchedOutlines]) {
+    const o = byId[id]; if (!o.orient || angledIds.has(id) || !hosts.length) continue;
+    const q = o.orient; if (q.dep < 3 || Math.max(q.len, q.dep) > 96) continue;
+    const corners = [[q.a0, q.c0], [q.a1, q.c0], [q.a1, q.c1], [q.a0, q.c1]].map(([aa, cc]) => [aa * q.ux - cc * q.uy, aa * q.uy + cc * q.ux]);
+    let found = null;
+    for (const h of hosts) {
+      const f = gondolaFrame(h), L = gondolaLengthIn(h), D = h.depthIn || 24;
+      const ha0 = h.x * f.u[0] + h.y * f.u[1], hc0 = h.x * f.v[0] + h.y * f.v[1];
+      const as = corners.map((c) => c[0] * f.u[0] + c[1] * f.u[1]), cs = corners.map((c) => c[0] * f.v[0] + c[1] * f.v[1]);
+      const a0 = Math.min(...as), a1 = Math.max(...as), c0 = Math.min(...cs), c1 = Math.max(...cs);
+      if (Math.min(c1, hc0 + D) - Math.max(c0, hc0) < Math.min(c1 - c0, D) * 0.5) continue; // not across this gondola's width
+      const far = Math.abs(a0 - (ha0 + L)) <= 8, near = Math.abs(a1 - ha0) <= 8;
+      if (!far && !near) continue;
+      if (a1 - a0 < 6 || c1 - c0 < 6) continue;
+      found = { h, f, a0, a1, c0, c1, far };
+      break;
+    }
+    if (!found) continue;
+    const { h, f, a0, a1, c0, c1, far } = found;
+    // the cap's length runs across the host; its depth reaches away along the host's direction; its origin corner is the far side in that direction
+    const ao = a1, co = c0, r2 = (v) => Math.round(v * 100) / 100;
+    const g = makeGondola({ id, label: `${h.label ? h.label.split(" ")[0] + " " : ""}end cap ${far ? "far" : "near"}`.replace(/^ /, ""), kind: "endcap", sectionIn: c1 - c0, lengthIn: c1 - c0, depthIn: r2(a1 - a0), heightIn: h.heightIn, angle: (h.angle + 90) % 360, x: r2(ao * f.u[0] + co * f.v[0]), y: r2(ao * f.u[1] + co * f.v[1]) });
+    angledIds.add(id);
+    angledFixtures.push({ outlineId: id, label: g.label, parsed: null, gondola: g, notes: [{ type: "angled", angle: g.angle, sides: 1 }, { type: "endcap", host: h.label || h.id }], distIn: 0 });
+  }
   const fixtures = m2.matched.map((m) => {
     const o = byId[m.outlineId];
     const lk = layerKind(o.layer); const parsedK = m.parsed && !m.parsed.kind && lk ? { ...m.parsed, kind: lk } : m.parsed;
     const made = gondolaFromOutline(o, parsedK);
     return { outlineId: m.outlineId, label: m.label, parsed: m.parsed, gondola: made.gondola, notes: made.notes, distIn: m.distIn };
   });
+  fixtures.push(...angledFixtures);
   const scalePts = (s) => ({ layer: s.layer, closed: s.closed, pts: s.pts.map(([x, y]) => [x * factor, y * factor]) });
   return {
     parsedSummary: { blocks: Object.keys(parsed.blocks).length, inserts: flat.inserts, segments: flat.segs.length, texts: flat.texts.length },
     layers, suggestedFixtureLayers: suggested, fixtureLayers,
     units: { chosen, fromHeader, guessed: guessedUnits || sheetGuess, sheetGuess: !!sheetGuess, guessSamples: guess.samples, guessAgreement: guess.confidence, factor },
-    outlines, fixtures, unmatchedOutlines: m2.unmatchedOutlines.map((id) => byId[id]), unusedLabels: m2.unusedLabels,
+    outlines, fixtures, unmatchedOutlines: m2.unmatchedOutlines.filter((id) => !angledIds.has(id)).map((id) => byId[id]), unusedLabels: m2.unusedLabels,
     // line work for the underlay, in inches
     underlay: flat.segs.map(scalePts),
     labels: labelsIn,

@@ -16115,7 +16115,7 @@ function AppContent({ session }) {
           </div>
         </div>
         <div className="p-6 max-w-[1600px] mx-auto">
-          <FloorPlanningModule role={userRole} userId={session?.user?.id} stores={stores} planograms={planograms} />
+          <FloorPlanningModule role={userRole} userId={session?.user?.id} stores={stores} planograms={planograms} performance={performance} products={products} />
         </div>
       </div>
     );

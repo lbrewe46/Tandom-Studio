@@ -9,14 +9,14 @@ export const FLOORPLAN_ROLES = [
 
 export const ACTIONS = [
   "floorplan.view", "floorplan.comment", "floorplan.edit", "floorplan.import", "floorplan.submit", "floorplan.approve",
-  "floorplan.view_store", "adjacency.edit", "blueprint.view", "blueprint.upload", "blueprint.propose_change", "blueprint.decide_change",
+  "floorplan.view_store", "floorplan.analyze", "adjacency.edit", "blueprint.view", "blueprint.upload", "blueprint.propose_change", "blueprint.decide_change",
 ];
 
 const ALL = ACTIONS;
 const PERMS = {
   admin: ALL,
   floor_planner: ["floorplan.view", "floorplan.comment", "floorplan.edit", "floorplan.import", "floorplan.submit", "adjacency.edit", "blueprint.view", "blueprint.propose_change"],
-  category_manager: ["floorplan.view", "floorplan.comment", "floorplan.approve", "adjacency.edit", "blueprint.view"],         // Space Planner in the UI
+  category_manager: ["floorplan.view", "floorplan.comment", "floorplan.approve", "floorplan.analyze", "adjacency.edit", "blueprint.view"],         // Space Planner in the UI
   event_planner: [],                                                                                                         // not decided; add when asked
   regional_manager: ["floorplan.view_store"],                                                                                // stores in their regions
   store_associate: ["floorplan.view_store"],                                                                                 // their one store

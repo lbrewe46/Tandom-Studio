@@ -73,3 +73,12 @@ export function gondolaFromOutline(outline, parsed, { sectionIn = STANDARD_SECTI
     : makeGondola({ id: outline.id, label: parsed?.text || "", kind: parsed?.kind || "gondola", lengthIn, sectionIn, heightIn: parsed?.heightIn || 66, depthIn: parsed?.depthIn || Math.min(w, h), x: outline.x0, y: outline.y0, angle: horizontal ? 0 : 90 });
   return { gondola: g, notes };
 }
+
+// A fixture drawn at an angle (the outline's own direction is in outline.orient). The origin corner is the one with the smallest position along
+// the length and across it, which is how every angled gondola in the plan is anchored. A pair of side-by-side outlines becomes one two-sided gondola.
+export function gondolaFromAngled(outline, { label = "", kind = "gondola", sectionIn = STANDARD_SECTION_IN, doubleSided = false } = {}) {
+  const q = outline.orient;
+  const x = q.a0 * q.ux + q.c0 * -q.uy, y = q.a0 * q.uy + q.c0 * q.ux;
+  const g = makeGondola({ id: outline.id, label, kind, lengthIn: q.len, sectionIn, heightIn: 66, depthIn: Math.round(q.dep * 10) / 10, x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100, angle: q.angle, doubleSided });
+  return g;
+}

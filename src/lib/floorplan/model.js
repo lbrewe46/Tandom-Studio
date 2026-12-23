@@ -89,14 +89,26 @@ export const makeFloorPlan = ({ id, storeId, name = "", status = "wip", eventDat
 // side B is the sections in `sectionsB` (absent on a single-sided gondola or wall run). Each side is a "run": it has its own sections and
 // its own category blocks. Blocks point at a run by id: "g1" is side A of g1, "g1~B" is side B. On a double-sided gondola each side
 // takes half the depth. Side A is the near edge (bottom, or left when the gondola runs up and down), side B the far edge.
+// Directions a gondola can run: the grid (0, 90) and the angles produce and specialty layouts use. 90 and 270 are "up and down".
+export const ANGLES = [0, 30, 45, 60, 90, 120, 135, 150];
+export const ANGLE_LABEL = { 0: "Left to right", 30: "Angled 30°", 45: "Angled 45°", 60: "Angled 60°", 90: "Up and down", 120: "Angled 120°", 135: "Angled 135°", 150: "Angled 150°" };
+// The two directions of a gondola: u runs along its length, v across its depth from the origin corner (x, y). 0 and 90 keep their original
+// meaning (90 runs up the page with its depth to the right); other angles turn counter-clockwise about the origin corner.
+export function gondolaFrame(g) {
+  const a = (((g?.angle || 0) % 360) + 360) % 360;
+  if (a === 0 || a === 180) return { u: [1, 0], v: [0, 1], axis: true, a };
+  if (a === 90 || a === 270) return { u: [0, 1], v: [1, 0], axis: true, a };
+  const r = (a * Math.PI) / 180;
+  return { u: [Math.cos(r), Math.sin(r)], v: [-Math.sin(r), Math.cos(r)], axis: false, a };
+}
 export const SIDE_B = "~B";
 export const isDoubleSided = (g) => Array.isArray(g?.sectionsB) && g.sectionsB.length > 0;
 export const runParentId = (id) => (String(id).endsWith(SIDE_B) ? String(id).slice(0, -SIDE_B.length) : String(id));
 export function sideRun(g, side) {
   if (!isDoubleSided(g)) return side === "B" ? null : g;
   const half = (g.depthIn || 24) / 2;
-  const vertical = g.angle === 90 || g.angle === 270;
-  if (side === "B") return { ...g, id: g.id + SIDE_B, parentId: g.id, side: "B", sections: g.sectionsB, depthIn: half, x: vertical ? g.x + half : g.x, y: vertical ? g.y : g.y + half };
+  const f = gondolaFrame(g);
+  if (side === "B") return { ...g, id: g.id + SIDE_B, parentId: g.id, side: "B", sections: g.sectionsB, depthIn: half, x: g.x + f.v[0] * half, y: g.y + f.v[1] * half };
   return { ...g, parentId: g.id, side: "A", depthIn: half };
 }
 export const gondolaRuns = (plan) => (plan.gondolas || []).flatMap((g) => (isDoubleSided(g) ? [sideRun(g, "A"), sideRun(g, "B")] : [g]));

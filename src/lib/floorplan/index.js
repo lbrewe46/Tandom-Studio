@@ -12,3 +12,4 @@ export * from "./link.js";
 export * from "./rules.js";
 export * from "./fixtures.js";
 export * from "./place.js";
+export * from "./analysis.js";

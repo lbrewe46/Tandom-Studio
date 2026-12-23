@@ -10,7 +10,7 @@ const { ft, feetLabel, makeGondola, makeBlock, makePlacement, makePath, makeFloo
   effectiveRules, scoreLayout, blockNeighbors, compareNeighbors, GROCERY_STARTER_RULES, GROCERY_STARTER_GROUPS,
   parseLength, parseFixtureLabel, matchLabels, gondolaFromOutline, can, visibleFloorPlans, canEditPlan, canApprovePlan,
   readBlueprint, flatten, parseDxfStructure, cleanText, sectionRects, planBounds, spansFromSections, createBlock, addSectionsToBlock, removeSectionsFromBlock, deleteBlock, addPlacement, movePlacement, updatePlacement,
-  blockStats, selectionTotals, totalsByName, replicateGondola, copyBlockFromPlan, blockSize, addGondola, moveGondola, updateGondola, setSectionWidth, removeGondola, compactUnderlay, underlayPathData, blueprintFromImport, newFloorPlan, clipToFixtures, resolveStatuses, parsePsaDoors, librarySummaries, sizeOptions, linkPlacements, linkReport, syncPlacementsFromLibrary, doorChecks, resizeNeeds, resizeRequestsAcrossPlans, emptyDoc, starterDoc, normalizeDoc, validateRule, addRule, updateRule, deleteRule, acceptSuggestions, setGroup, deleteGroup, copyRules, rulesToCsv, rulesFromCsv, applyUpload, freeSpans, planFit, firstFit, placePlanogram, unplacePlanogram, emptyFixtureDoc, starterFixtureDoc, validateFixture, addFixture, updateFixture, deleteFixture, acceptFixtureSuggestions, gondolaSpecFromFixture, fixtureFromGondola, fixtureDifferences, applyFixtureToGondola, entryLengthIn, gondolaBox, gondolaRuns, gondolaById, isDoubleSided, setGondolaSides, addEndCap, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, buildMatrix, matrixCategories, neighboursOfBlock, wantedNeighbours, planToRow, planFromRow, blueprintToRow, blueprintFromRow } = fp;
+  blockStats, selectionTotals, totalsByName, replicateGondola, setGondolaAngle, gondolaFootprint, gondolasOverlap, polysOverlap, gondolaFrame, ANGLES, analyzeSelection, heatMap, facingGondolas, refsForAisle, HEAT_MEASURES, resizeGondolaEnd, periodWindows, refsForGondola, refsForKind, refsForBlock, refsForRange, refsInBox, analysisToCsv, copyBlockFromPlan, blockSize, addGondola, moveGondola, updateGondola, setSectionWidth, removeGondola, compactUnderlay, underlayPathData, blueprintFromImport, newFloorPlan, clipToFixtures, resolveStatuses, parsePsaDoors, librarySummaries, sizeOptions, linkPlacements, linkReport, syncPlacementsFromLibrary, doorChecks, resizeNeeds, resizeRequestsAcrossPlans, emptyDoc, starterDoc, normalizeDoc, validateRule, addRule, updateRule, deleteRule, acceptSuggestions, setGroup, deleteGroup, copyRules, rulesToCsv, rulesFromCsv, applyUpload, freeSpans, planFit, firstFit, placePlanogram, unplacePlanogram, emptyFixtureDoc, starterFixtureDoc, validateFixture, addFixture, updateFixture, deleteFixture, acceptFixtureSuggestions, gondolaSpecFromFixture, fixtureFromGondola, fixtureDifferences, applyFixtureToGondola, entryLengthIn, gondolaBox, gondolaRuns, gondolaById, isDoubleSided, setGondolaSides, addEndCap, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, buildMatrix, matrixCategories, neighboursOfBlock, wantedNeighbours, planToRow, planFromRow, blueprintToRow, blueprintFromRow } = fp;
 
 let passed = 0;
 const test = (name, fn) => { try { fn(); passed++; console.log("  ok  " + name); } catch (e) { console.error("FAIL " + name + "\n", e); process.exitCode = 1; } };
@@ -678,6 +678,14 @@ test("an end cap is a neighbour of the block on the end it closes", () => {
   assert.deepEqual(pairs, ["Cereal+Granola", "Granola+Promo"]); // the cap closes the far end, which is Granola, not Cereal
   const near = addEndCap(dp(), "gd", { end: "near" }); assert.ok(gondolaBox(near.gondola).x1 <= 0.001);
 });
+test("an end cap on a turned gondola is a neighbour of the block on the end it closes", () => {
+  let p = addGondola({ gondolas: [], blocks: [], placements: [] }, { id: "ta", lengthIn: 96, sectionIn: 48, depthIn: 24, x: 0, y: 0, angle: 45 }).plan;
+  p = createBlock(p, { name: "Cereal", refs: refs("ta", 0) }).plan; p = createBlock(p, { name: "Granola", refs: refs("ta", 1) }).plan;
+  const cap = addEndCap(p, "ta", { end: "far" }); assert.ok(cap.ok); p = cap.plan;
+  p = createBlock(p, { name: "Promo", refs: refs(cap.gondola.id, 0) }).plan;
+  const names = new Map(p.blocks.map((b) => [b.id, b.name]));
+  assert.deepEqual(blockNeighbors(p).map((x) => [names.get(x.a), names.get(x.b)].sort().join("+")).sort(), ["Cereal+Granola", "Granola+Promo"]);
+});
 test("sides can be switched on and off; off is refused while a block sits on side B; deleting removes both sides' blocks", () => {
   let p = addGondola(newFloorPlan({ name: "T" }), { id: "g1", lengthIn: 96, sectionIn: 48 }).plan;
   p = setGondolaSides(p, "g1", true).plan; assert.deepEqual(p.gondolas[0].sectionsB.map((s) => s.widthIn), [48, 48]);
@@ -860,6 +868,264 @@ test("a cooler block takes one door per original section, even when the doors di
   const r = copyBlockFromPlan(dst, src, beer.id, { runId: "dc" });
   assert.ok(r.ok); assert.deepEqual(r.plan.blocks[0].spans, [{ gondolaId: "dc", from: 0, to: 2 }]);
   assert.equal(copyBlockFromPlan(dst, src, "nope", { runId: "dc" }).error, "unknown_block");
+});
+
+console.log("select and analyze");
+// A store with one two-sided gondola: side A has Cereal (2 planogram sections, 2 physical) ; side B has Pasta (1 section of 96 across 2 physical).
+const pgs = [
+  { id: "pgC", name: "Cereal 8ft", category: "Cereal", sections: [{ width: 48, fixtures: [{ placements: [{ productId: "oats" }, { productId: "flakes" }] }] }, { width: 48, fixtures: [{ placements: [{ productId: "puffs" }] }] }] },
+  { id: "pgP", name: "Pasta 8ft", category: "Pasta", sections: [{ width: 96, fixtures: [{ placements: [{ productId: "penne" }, { productId: "oats" }, { productId: "dead" }] }] }] },
+];
+const wk = (d, units, price = 2, cost = 1, storeId = "s1") => ({ weekEnding: d, units, price, unitCost: cost, storeId });
+const weeks = (n, end, f) => Array.from({ length: n }, (_, i) => { const t = Date.parse(end + "T00:00:00Z") - i * 7 * 86400000; return f(new Date(t).toISOString().slice(0, 10)); });
+const perf = {
+  oats: [...weeks(26, "2026-12-19", (d) => wk(d, 10, 3, 1)), wk("2026-12-19", 99, 3, 1, "s2")],   // $30/week, other store ignored
+  flakes: weeks(26, "2026-12-19", (d) => wk(d, 10, 2, 1)),     // $20/week
+  puffs: weeks(13, "2026-12-19", (d) => wk(d, 5, 2, 1)),       // $10/week now, nothing before
+  penne: weeks(26, "2026-12-19", (d) => wk(d, 20, 1, 0.5)),    // $20/week
+  dead: [],
+};
+const an = () => {
+  let p = newFloorPlan({ name: "T", storeId: "s1" });
+  p = addGondola(p, { id: "ga", label: "Aisle 1", lengthIn: 96, doubleSided: true, depthIn: 30, x: 0, y: 0 }).plan; // 2 sections per side
+  p = createBlock(p, { name: "Cereal", refs: refs("ga", 0, 1) }).plan;
+  p = addPlacement(p, { blockId: p.blocks[0].id, planogramId: "pgC", name: "Cereal 8ft", widthIn: 96 }).plan;
+  p = createBlock(p, { name: "Pasta", refs: refs("ga~B", 0, 1) }).plan;
+  p = addPlacement(p, { blockId: p.blocks[1].id, planogramId: "pgP", name: "Pasta 8ft", widthIn: 96 }).plan;
+  return p;
+};
+const names = new Map([["oats", "Oats"], ["flakes", "Flakes"], ["puffs", "Puffs"], ["penne", "Penne"], ["dead", "Dead item"]]);
+const run = (p, r, o = {}) => analyzeSelection(p, { planograms: pgs, perf, productNames: names, refs: r, ...o });
+test("periods are 13 weeks ending at the store's latest week, with the 13 before", () => {
+  const w = periodWindows(perf, "s1"); assert.equal(w.cur.end, "2026-12-19"); assert.equal(w.cur.start, "2026-09-20"); assert.equal(w.prior.end, "2026-09-19"); assert.equal(w.prior.start, "2026-06-21");
+  assert.equal(periodWindows(perf, "nobody"), null);
+});
+test("selecting the whole Cereal side adds up its products: sales, units, profit, per foot and trend", () => {
+  const p = an(); const a = run(p, refsForGondola(p, "ga", "A"));
+  assert.ok(a.ok);
+  // oats is also on Pasta (weight 1 of 2 placements): half of its sales sit on Cereal. flakes 20 + puffs 10 + oats 30/2 = 45 a week x 13
+  assert.equal(Math.round(a.totals.sales), 45 * 13); assert.equal(a.totals.feet, 8);
+  assert.equal(Math.round(a.totals.salesPerFt), Math.round((45 * 13) / 8));
+  assert.equal(a.estimate, false); assert.equal(a.placements.length, 1);
+  assert.equal(Math.round(a.totals.priorSales), 35 * 13); // puffs had no sales before
+  assert.ok(a.totals.trendPct > 28 && a.totals.trendPct < 29);
+});
+test("the whole plan adds up to the sales of the products on it, with no product counted twice", () => {
+  const p = an(); const a = run(p, refsForGondola(p, "ga", "both"));
+  assert.equal(Math.round(a.totals.sales), (30 + 20 + 10 + 20) * 13); assert.equal(Math.round(a.totals.index * 100), 100);
+});
+test("a partial run uses only the planogram sections that sit on the selected sections", () => {
+  const p = an(); const a = run(p, refsForRange(p, "ga", 0, 0)); // first Cereal section: oats (shared) and flakes
+  assert.equal(Math.round(a.totals.sales), (15 + 20) * 13); assert.equal(a.estimate, false); assert.equal(a.totals.feet, 4);
+  assert.deepEqual(a.sections.map((s) => s.idx), [0]);
+});
+test("when the planogram's cuts do not line up with the physical sections the figures are shared by width and marked as estimates", () => {
+  const p = an(); const a = run(p, refsForRange(p, "ga~B", 0, 0)); // first 48 in of a 96 in Pasta section
+  assert.equal(a.estimate, true); assert.equal(Math.round(a.totals.sales), Math.round((20 + 15 + 0) * 13 / 2));
+});
+test("products with no sales are listed, best and worst are ranked, and free sections add feet but no sales", () => {
+  const p = an(); const a = run(p, refsForGondola(p, "ga", "B"));
+  assert.deepEqual(a.noSales.map((x) => x.name), ["Dead item"]); assert.equal(a.best[0].name, "Penne");
+  let q = addGondola(p, { id: "gf", lengthIn: 96, x: 0, y: 200, depthIn: 24 }).plan;
+  const b = run(q, refsForGondola(q, "gf")); assert.equal(b.totals.sales, 0); assert.equal(b.totals.feet, 8); assert.equal(b.emptyFeet, 8);
+});
+test("ways to select: a type, a block, a box on the floor", () => {
+  let p = an(); p = addGondola(p, { id: "gc", kind: "cooler", sections: [30, 30], x: 0, y: 300, depthIn: 30 }).plan;
+  assert.equal(refsForKind(p, "cooler").length, 2); assert.equal(refsForBlock(p, p.blocks[0].id).length, 2);
+  assert.equal(refsInBox(p, { x0: -10, y0: -10, x1: 200, y1: 50 }).length, 4); // both sides of the first gondola, not the cooler
+  assert.equal(refsInBox(p, { x0: 0, y0: 290, x1: 10, y1: 310 }).length, 1);
+});
+test("a plan without a store, or a store without sales, says so; the table exports", () => {
+  const p = an(); assert.equal(analyzeSelection({ ...p, storeId: null }, { planograms: pgs, perf, refs: [] }).error, "no_store");
+  assert.equal(analyzeSelection({ ...p, storeId: "s9" }, { planograms: pgs, perf, refs: [] }).error, "no_performance");
+  const csv = analysisToCsv(run(p, refsForGondola(p, "ga", "A"))); assert.ok(csv.includes("Selection total") && csv.split("\n").length >= 4);
+});
+
+console.log("drag an end to resize");
+const rz = () => addGondola({ gondolas: [], blocks: [], placements: [] }, { id: "gr", lengthIn: 192, depthIn: 24, x: 0, y: 0, doubleSided: true }).plan; // 4 + 4 sections of 48
+test("dragging the far end out adds whole sections to both sides, and in removes them", () => {
+  const p = rz();
+  const out = resizeGondolaEnd(p, "gr", 100); // 100 in is about 2 sections
+  assert.ok(out.ok); assert.equal(out.changed, 2); assert.equal(out.plan.gondolas[0].sections.length, 6); assert.equal(out.plan.gondolas[0].sectionsB.length, 6);
+  const back = resizeGondolaEnd(out.plan, "gr", -100); assert.equal(back.plan.gondolas[0].sections.length, 4);
+  assert.equal(new Set(out.plan.gondolas[0].sections.map((s) => s.id)).size, 6);
+  assert.equal(resizeGondolaEnd(p, "gr", 10).changed, 0); // under half a section: nothing
+});
+test("a gondola turned up and down grows along y, a block on the end sections or a lock refuses, and so does hitting another fixture", () => {
+  const v = addGondola({ gondolas: [], blocks: [], placements: [] }, { id: "gv", lengthIn: 96, angle: 90, x: 0, y: 0, depthIn: 24 }).plan;
+  assert.equal(gondolaBox(resizeGondolaEnd(v, "gv", 48).plan.gondolas[0]).y1, 144);
+  let p = createBlock(rz(), { name: "Cereal", refs: refs("gr", 2, 3) }).plan;
+  assert.equal(resizeGondolaEnd(p, "gr", -96).error, "sections_in_use");
+  assert.equal(resizeGondolaEnd(p, "gr", -400).error, "keep_one_section");
+  assert.equal(resizeGondolaEnd({ ...rz(), gondolas: [{ ...rz().gondolas[0], locked: true }] }, "gr", 96).error, "gondola_locked");
+  const q = addGondola(rz(), { id: "gz", lengthIn: 48, x: 220, y: 0, depthIn: 24 }).plan;
+  assert.equal(resizeGondolaEnd(q, "gr", 96).error, "would_overlap"); assert.equal(q.gondolas[0].sections.length, 4);
+});
+
+console.log("colour the floor, select an aisle");
+test("the heat map colours every section that has data, the weakest light and the strongest dark, and leaves empty sections out", () => {
+  const p = an(); const all = refsForGondola(p, "ga", "both"); const a = run(p, all);
+  const h = heatMap(p, a, "salesPerFt");
+  assert.equal(h.cells.size, 4); assert.ok(h.max > h.min);
+  const lo = [...h.cells.values()].find((c) => c.value === h.min), hi = [...h.cells.values()].find((c) => c.value === h.max);
+  assert.notEqual(lo.color, hi.color); assert.ok(parseInt(hi.color.slice(1, 3), 16) < parseInt(lo.color.slice(1, 3), 16)); // darker
+  const q = addGondola(p, { id: "gf2", lengthIn: 96, x: 0, y: 200, depthIn: 24 }).plan; // free sections: no data
+  assert.equal(heatMap(q, run(q, refsForGondola(q, "gf2")), "salesPerFt").cells.size, 2); // free sections appear but with zero
+  assert.equal(heatMap(p, a, "nope"), null);
+});
+test("diverging measures put the centre at the plan average and colour below red, above green", () => {
+  const p = an(); const a = run(p, refsForGondola(p, "ga", "both"));
+  const h = heatMap(p, a, "index"); const vals = [...h.cells.values()];
+  const below = vals.find((c) => c.value < 1), above = vals.find((c) => c.value > 1);
+  assert.ok(below && above); assert.ok(parseInt(below.color.slice(1, 3), 16) > parseInt(below.color.slice(3, 5), 16)); // red-ish
+  assert.ok(parseInt(above.color.slice(3, 5), 16) > parseInt(above.color.slice(1, 3), 16)); // green-ish
+  assert.ok(HEAT_MEASURES.every((m) => ["sequential", "diverging"].includes(m.kind)));
+});
+test("an aisle is a gondola plus the ones facing it across the aisle, nearest on each side, and not ones too far away or not overlapping", () => {
+  let p = an(); // ga at y 0, 30 deep, x 0..96
+  p = addGondola(p, { id: "gn", lengthIn: 96, x: 0, y: 30 + 72, depthIn: 30 }).plan;   // 6 ft aisle above
+  p = addGondola(p, { id: "gs", lengthIn: 96, x: 0, y: -(72 + 30), depthIn: 30 }).plan; // 6 ft aisle below
+  p = addGondola(p, { id: "gfar", lengthIn: 96, x: 0, y: 30 + 72 + 30 + 400, depthIn: 30 }).plan; // too far
+  p = addGondola(p, { id: "gside", lengthIn: 96, x: 500, y: 30 + 72, depthIn: 30 }).plan; // does not overlap along the length
+  assert.deepEqual(facingGondolas(p, "ga").sort(), ["gn", "gs"]);
+  assert.equal(refsForAisle(p, "ga").length, 4 + 2 + 2); // ga has 2 + 2 sections, the two single-sided ones 2 each
+  assert.deepEqual(facingGondolas(p, "gn"), ["ga"]);
+});
+
+console.log("angled gondolas");
+const ang = (id, a, x = 0, y = 0, extra = {}) => ({ id, lengthIn: 96, depthIn: 24, x, y, angle: a, ...extra });
+const nr = (a, b, tol = 0.01) => Math.abs(a - b) < tol;
+test("a 45 degree gondola's sections are turned boxes along its direction, and the grid ones are exactly as before", () => {
+  const p = addGondola({ gondolas: [], blocks: [], placements: [] }, ang("g45", 45)).plan; const g = p.gondolas[0];
+  const rs = sectionRects(g); assert.equal(rs.length, 2); assert.equal(rs[0].poly.length, 4);
+  const c = Math.SQRT1_2; assert.ok(nr(rs[0].poly[1][0], 48 * c) && nr(rs[0].poly[1][1], 48 * c)); // end of section 1 runs up and right
+  assert.ok(nr(rs[1].poly[1][0], 96 * c));
+  const f = gondolaFootprint(g); assert.ok(nr(f[1][0], 96 * c) && nr(f[3][0], -24 * c)); // depth runs up and to the left
+  const flat = sectionRects(addGondola({ gondolas: [], blocks: [], placements: [] }, ang("g0", 0)).plan.gondolas[0]); assert.equal(flat[0].poly, undefined); assert.equal(flat[1].x, 48);
+  const up = sectionRects(addGondola({ gondolas: [], blocks: [], placements: [] }, ang("g90", 90)).plan.gondolas[0]); assert.deepEqual([up[0].x, up[0].y, up[0].w, up[0].h], [0, 0, 24, 48]);
+});
+test("setting an angle keeps the gondola centred where it was, refuses odd angles, and a locked one", () => {
+  let p = addGondola({ gondolas: [], blocks: [], placements: [] }, ang("g1", 0, 100, 50)).plan;
+  const mid = (g) => { const f = gondolaFootprint(g); return [(f[0][0] + f[2][0]) / 2, (f[0][1] + f[2][1]) / 2]; };
+  const before = mid(p.gondolas[0]);
+  for (const a of [30, 45, 60, 90, 120, 135, 150, 0]) { const r = setGondolaAngle(p, "g1", a); assert.ok(r.ok); p = r.plan; assert.equal(p.gondolas[0].angle, a); const m = mid(p.gondolas[0]); assert.ok(nr(m[0], before[0]) && nr(m[1], before[1]), "angle " + a); }
+  assert.equal(setGondolaAngle(p, "g1", 17).error, "bad_angle");
+  assert.equal(setGondolaAngle({ ...p, gondolas: [{ ...p.gondolas[0], locked: true }] }, "g1", 45).error, "gondola_locked");
+  assert.equal(rotateGondola(setGondolaAngle(p, "g1", 30).plan, "g1").plan.gondolas[0].angle, 120);
+  assert.ok(ANGLES.includes(45) && !gondolaFrame({ angle: 45 }).axis && gondolaFrame({ angle: 90 }).axis);
+});
+test("overlap uses the real outline: two diagonal gondolas side by side are apart even where their boxes overlap, and crossing ones overlap", () => {
+  const a = addGondola({ gondolas: [] }, ang("a", 45, 0, 0)).plan.gondolas[0];
+  const apart = addGondola({ gondolas: [] }, ang("b", 45, 40, 0)).plan.gondolas[0];       // slid sideways along the x axis: parallel and clear of a
+  const hit = addGondola({ gondolas: [] }, ang("c", 135, 40, 0)).plan.gondolas[0];        // crosses a
+  const b1 = gondolaBox(a), b2 = gondolaBox(apart);
+  assert.ok(b1.x1 > b2.x0 && b1.y1 > b2.y0); // the boxes do overlap
+  assert.equal(gondolasOverlap(a, apart), false); assert.equal(gondolasOverlap(a, hit), true);
+  assert.equal(polysOverlap([[0, 0], [10, 0], [10, 10], [0, 10]], [[10, 0], [20, 0], [20, 10], [10, 10]]), false); // touching edges
+});
+test("a double-sided turned gondola puts side B across its depth, and sides are back to back", () => {
+  let p = addGondola({ gondolas: [], blocks: [], placements: [] }, ang("gd", 45, 0, 0, { doubleSided: true, depthIn: 30 })).plan;
+  const runs = gondolaRuns(p); const c = Math.SQRT1_2;
+  assert.ok(nr(runs[1].x, -15 * c) && nr(runs[1].y, 15 * c)); // B is half the depth across, up and to the left
+  p = createBlock(p, { name: "Cereal", refs: refs("gd", 0, 1) }).plan; p = createBlock(p, { name: "Milk", refs: refs("gd~B", 0, 1) }).plan;
+  assert.deepEqual(blockNeighbors(p).map((x) => x.scope), ["back_to_back"]);
+});
+test("parallel turned gondolas face each other across an aisle; ones turned differently, or too far apart, do not", () => {
+  const mk = (a2) => { let p = addGondola({ gondolas: [], blocks: [], placements: [] }, ang("g1", 45, 0, 0)).plan; p = addGondola(p, ang("g2", a2, -72 * Math.SQRT1_2 * 1 - 24 * Math.SQRT1_2 + 0, 72 * Math.SQRT1_2 + 24 * Math.SQRT1_2 + 0)).plan; p = createBlock(p, { name: "Apples", refs: refs("g1", 0, 1) }).plan; return createBlock(p, { name: "Bananas", refs: refs("g2", 0, 1) }).plan; };
+  // g2 is g1 moved 96 in across (v = (-sin, cos)): origin shifts by 96*(-0.707, 0.707) minus 24 deep = a 72 in aisle
+  const c = Math.SQRT1_2; let p = addGondola({ gondolas: [], blocks: [], placements: [] }, ang("g1", 45, 0, 0)).plan; p = addGondola(p, ang("g2", 45, -96 * c, 96 * c)).plan;
+  p = createBlock(p, { name: "Apples", refs: refs("g1", 0, 1) }).plan; p = createBlock(p, { name: "Bananas", refs: refs("g2", 0, 1) }).plan;
+  assert.deepEqual(blockNeighbors(p).map((x) => x.scope), ["facing"]);
+  const diff = setGondolaAngle(p, "g2", 135).plan; assert.deepEqual(blockNeighbors(diff).map((x) => x.scope), []);
+  const far = { ...p, gondolas: p.gondolas.map((g) => (g.id === "g2" ? { ...g, x: -400 * c, y: 400 * c } : g)) }; assert.deepEqual(blockNeighbors(far).map((x) => x.scope), []);
+});
+test("copies of a turned gondola go along its own direction, resizing its end follows it, a box finds its sections, and end caps turn with them", () => {
+  const p = addGondola({ gondolas: [], blocks: [], placements: [] }, ang("g1", 30, 0, 0)).plan; const c30 = Math.cos(Math.PI / 6), s30 = Math.sin(Math.PI / 6);
+  const r = replicateGondola(p, "g1", { copies: 2, direction: "right", gapIn: 24 }); assert.ok(r.ok);
+  assert.ok(nr(r.gondolas[0].x, 120 * c30) && nr(r.gondolas[0].y, 120 * s30)); // 96 long + 24 gap along 30 degrees
+  const up = replicateGondola(p, "g1", { copies: 1, direction: "up", gapIn: 48 }); assert.ok(nr(up.gondolas[0].x, -72 * s30) && nr(up.gondolas[0].y, 72 * c30)); // across: 24 deep + 48 gap
+  const grown = resizeGondolaEnd(p, "g1", 50); assert.equal(grown.plan.gondolas[0].sections.length, 3);
+  const blocker = addGondola(p, ang("gb", 30, 150 * c30, 150 * s30)).plan; assert.equal(resizeGondolaEnd(blocker, "g1", 96).error, "would_overlap");
+  // an end cap on a turned gondola is turned a quarter from it and sits square across its end
+  const cp = addEndCap(p, "g1", { end: "far", widthIn: 36, depthIn: 18 }); assert.ok(cp.ok); assert.equal(cp.gondola.angle, 120);
+  const capPoly = sectionRects(cp.gondola)[0].poly, hostPoly = sectionRects(p.gondolas[0])[1].poly; // host's last section
+  const proj = (pt) => pt[0] * c30 + pt[1] * s30; // along the host's direction
+  assert.ok(Math.abs(Math.min(...capPoly.map(proj)) - Math.max(...hostPoly.map(proj))) < 0.05); // starts exactly where the host ends
+  assert.ok(Math.abs(Math.max(...capPoly.map(proj)) - Math.min(...capPoly.map(proj)) - 18) < 0.05); // 18 deep along the host
+  const both = addEndCap(p, "g1", { end: "both" }); assert.equal(both.gondolas.length, 2); assert.equal(both.plan.gondolas.length, 3);
+  assert.equal(addEndCap(p, "g1", { widthIn: 2 }).error, "bad_endcap");
+  assert.equal(addEndCap(blocker, "g1", { end: "far", depthIn: 60 }).error, "endcap_overlaps");
+  const sec1 = sectionRects(p.gondolas[0])[0].poly; const inside = refsInBox(p, { x0: sec1[1][0] - 5, y0: sec1[1][1] - 5, x1: sec1[1][0] + 1, y1: sec1[1][1] + 1 });
+  assert.deepEqual(inside.map((x) => x.idx), [0, 1].filter((i) => polysOverlap(sectionRects(p.gondolas[0])[i].poly, [[sec1[1][0] - 5, sec1[1][1] - 5], [sec1[1][0] + 1, sec1[1][1] - 5], [sec1[1][0] + 1, sec1[1][1] + 1], [sec1[1][0] - 5, sec1[1][1] + 1]])));
+});
+test("a drawing with angled two-sided gondolas imports as angled gondolas, not boxes", () => {
+  const r = fp.readBlueprint(fs.readFileSync(new URL("./fixture-small-grocery-angled.dxf", import.meta.url), "utf8"));
+  const ang = r.fixtures.filter((f) => f.gondola.angle === 60);
+  assert.equal(ang.length, 7); // five two-sided gondolas and two produce tables
+  const two = ang.filter((f) => f.gondola.sectionsB); assert.equal(two.length, 5);
+  assert.deepEqual(two.map((f) => f.label), ["G1 BAKERY / BREAD", "G2 CANNED / SOUPS", "G3 PASTA / SAUCES", "G4 CEREAL / COFFEE", "G5 SNACKS / DRINKS"]);
+  assert.equal(r.fixtures.filter((f) => f.gondola.kind === "cooler" || f.gondola.kind === "freezer").length, 3);
+  assert.equal(r.outlines.filter((o) => o.orient && o.orient.dep < 3).length, 0); // tick marks are not fixtures
+  // the small boxes across the ends become end caps, square to their gondola, not on top of anything
+  const caps = r.fixtures.filter((f) => f.gondola.kind === "endcap"); assert.equal(caps.length, 10);
+  assert.ok(caps.every((f) => f.gondola.angle === 150 && f.gondola.sections.length === 1));
+  assert.deepEqual(caps.map((f) => f.label).slice(0, 2), ["G1 end cap near", "G1 end cap far"]);
+  const all = fp.blueprintFromImport(r, { id: "bp2", name: "y" }).gondolas; const bodies = all.filter((g) => g.kind !== "endcap");
+  for (const c of all.filter((g) => g.kind === "endcap")) for (const o of all) if (o !== c) assert.equal(fp.gondolasOverlap(c, o), false, `${c.label} overlaps ${o.label}`);
+  // the imported gondola stands exactly where it was drawn
+  const bp = fp.blueprintFromImport(r, { id: "bp", name: "x" }); const g1 = bp.gondolas.find((g) => g.label.startsWith("G1"));
+  const o = r.outlines.find((x) => x.id === g1.id); const poly = fp.sectionRects(g1).flatMap((s) => s.poly || []);
+  assert.ok(Math.abs(Math.min(...poly.map((p) => p[0])) - o.x0) < 1 && Math.abs(Math.max(...poly.map((p) => p[1])) - o.y1) < 1);
+});
+test("a store outline, an entrance on any wall, and turning the whole store", () => {
+  const { setStoreSize, placeEntrance, setEntranceDir, rotateStore, rotateUnderlay, planBounds } = fp;
+  const empty = { gondolas: [], blocks: [], placements: [] };
+  const sized = setStoreSize(empty, { widthIn: 200 * 12, depthIn: 300 * 12 }); assert.ok(sized.ok);
+  assert.deepEqual(sized.plan.store, { x: 0, y: 0, widthIn: 2400, depthIn: 3600 });
+  assert.equal(setStoreSize(empty, { widthIn: 5, depthIn: 5 }).error, "bad_store");
+  assert.equal(setStoreSize(sized.plan, {}).plan.store, null);
+  const b = planBounds(sized.plan, 0); assert.equal(b.x1, 2400); assert.equal(b.y1, 3600);
+  const st = sized.plan;
+  assert.deepEqual(placeEntrance(st, { x: 1000, y: 40 }), { x: 1000, y: 0, dir: "up" }); // bottom wall: shoppers walk up
+  assert.deepEqual(placeEntrance(st, { x: 1000, y: 3580 }), { x: 1000, y: 3600, dir: "down" });
+  assert.deepEqual(placeEntrance(st, { x: 30, y: 900 }), { x: 0, y: 900, dir: "right" }); // a side entry
+  assert.deepEqual(placeEntrance(st, { x: 2390, y: 900 }), { x: 2400, y: 900, dir: "left" });
+  assert.deepEqual(placeEntrance(empty, { x: 5, y: 6 }, "left"), { x: 5, y: 6, dir: "left" });
+  assert.equal(setEntranceDir({ ...empty, entrance: { x: 1, y: 2 } }, "down").plan.entrance.dir, "down");
+  // turning: a 96 in gondola lying along the bottom wall stands along the right wall after a quarter turn left, the entrance goes with it
+  let p = addGondola({ ...st, gondolas: [], blocks: [], placements: [] }, { id: "g1", lengthIn: 96, depthIn: 24, x: 100, y: 50, angle: 0 }).plan;
+  p = { ...p, entrance: { x: 1000, y: 0, dir: "up" } };
+  const t1 = rotateStore(p, 1); assert.ok(t1.ok);
+  assert.equal(t1.plan.store.widthIn, 3600); assert.equal(t1.plan.store.depthIn, 2400);
+  assert.deepEqual([t1.plan.store.x, t1.plan.store.y], [-3600, 0]);
+  const g = t1.plan.gondolas[0]; assert.equal(g.angle, 90); assert.deepEqual([g.x, g.y], [-74, 100]); // 24 deep, 96 long, now running up the screen
+  assert.deepEqual(t1.plan.entrance, { x: 0, y: 1000, dir: "left" }); assert.equal(t1.plan.underlayTurns, 1);
+  // four quarter turns come home
+  let q = p; for (let i = 0; i < 4; i++) q = rotateStore(q, 1).plan;
+  assert.deepEqual(q.store, p.store); assert.deepEqual([q.gondolas[0].x, q.gondolas[0].y, q.gondolas[0].angle], [100, 50, 0]); assert.equal(q.underlayTurns, 0);
+  assert.equal(rotateStore(p, -1).plan.underlayTurns, 3);
+  // an angled gondola turns with it
+  const a = addGondola({ gondolas: [], blocks: [], placements: [] }, { id: "ga", lengthIn: 96, depthIn: 24, x: 10, y: 20, angle: 30 }).plan;
+  const ra = rotateStore(a, 1).plan.gondolas[0]; assert.equal(ra.angle, 120); assert.ok(Math.abs(ra.x + 20) < 0.01 && Math.abs(ra.y - 10) < 0.01);
+  // not once categories or planograms are placed
+  assert.equal(rotateStore({ ...p, blocks: [{ id: "b" }] }, 1).error, "turn_has_content");
+  // the drawing turns the same way
+  const u = rotateUnderlay({ layers: ["W"], items: [[0, 0, [10, 0, 10, 5]]] }, 1); assert.deepEqual(u.items[0][2], [0, 10, -5, 10]);
+});
+test("copy several gondolas together as a set, one set-width apart, with their own names", () => {
+  const { replicateGondolaSet } = fp;
+  let p = { gondolas: [], blocks: [], placements: [] };
+  p = addGondola(p, { id: "a", label: "Aisle 1", lengthIn: 96, depthIn: 24, x: 0, y: 0, angle: 0 }).plan;
+  p = addGondola(p, { id: "b", label: "Aisle 2", lengthIn: 96, depthIn: 24, x: 0, y: 72, angle: 0 }).plan; // 48 in aisle above
+  const r = replicateGondolaSet(p, ["a", "b"], { copies: 2, direction: "right", gapIn: 60 }); assert.ok(r.ok);
+  assert.equal(r.plan.gondolas.length, 6);
+  assert.deepEqual(r.gondolas.map((g) => [g.x, g.y]), [[156, 0], [156, 72], [312, 0], [312, 72]]); // 96 wide + 60 gap
+  assert.deepEqual(r.gondolas.map((g) => g.label), ["Aisle 3", "Aisle 4", "Aisle 5", "Aisle 6"]); // names count on from the highest taken
+  const up = replicateGondolaSet(p, ["a", "b"], { copies: 1, direction: "up", gapIn: 48 }); assert.deepEqual(up.gondolas.map((g) => g.y), [144, 216]); // set is 96 tall + 48
+  assert.equal(replicateGondolaSet(p, ["a", "b"], { copies: 1, direction: "right", gapIn: -1 }).error, "bad_gap");
+  assert.equal(replicateGondolaSet(p, [], {}).error, "no_gondolas");
+  const tooClose = addGondola(p, { id: "c", lengthIn: 96, depthIn: 24, x: 160, y: 0, angle: 0 }).plan; assert.equal(replicateGondolaSet(tooClose, ["a", "b"], { copies: 1, direction: "right", gapIn: 60 }).error, "copy_overlaps");
+  const turned = addGondola(p, { id: "t", lengthIn: 96, depthIn: 24, x: 900, y: 900, angle: 30 }).plan; assert.equal(replicateGondolaSet(turned, ["a", "t"], { copies: 1 }).error, "set_angled");
 });
 
 console.log(`\n${passed} passed`);
