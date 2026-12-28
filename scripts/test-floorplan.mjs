@@ -1128,4 +1128,42 @@ test("copy several gondolas together as a set, one set-width apart, with their o
   const turned = addGondola(p, { id: "t", lengthIn: 96, depthIn: 24, x: 900, y: 900, angle: 30 }).plan; assert.equal(replicateGondolaSet(turned, ["a", "t"], { copies: 1 }).error, "set_angled");
 });
 
+console.log("space report");
+test("the space report sets each block's share of sales against its share of space and says where space could move", () => {
+  const { spaceReport, spaceReportToCsv } = fp;
+  const p = an(); const all = fp.gondolaRuns(p).flatMap((g) => g.sections.map((_, i) => ({ gondolaId: g.id, idx: i })));
+  const a = run(p, all); const rep = spaceReport(p, a); assert.ok(rep.ok);
+  assert.deepEqual(rep.rows.map((r) => r.name).sort(), ["Cereal", "Pasta"]); assert.equal(rep.totalFeet, 16);
+  const near1 = (x, y) => Math.abs(x - y) < 1e-6;
+  assert.ok(near1(rep.rows.reduce((n, r) => n + r.shareSales, 0), 1) && near1(rep.rows.reduce((n, r) => n + r.shareSpace, 0), 1));
+  assert.ok(near1(rep.rows.reduce((n, r) => n + r.balanceFt, 0), 0)); // moving space to match sales keeps the total
+  for (const r of rep.rows) assert.ok(near1(r.index, (r.shareSales / r.shareSpace) * 100));
+  const hi = rep.rows.reduce((x, y) => (x.index > y.index ? x : y)), lo = rep.rows.reduce((x, y) => (x.index > y.index ? y : x));
+  assert.ok(hi.balanceFt > 0 && lo.balanceFt < 0);
+  // a block with no planogram has space and no index
+  const bare = fp.createBlock(p, { name: "Empty", refs: [] }); // refused: no sections
+  assert.equal(bare.ok, false);
+  const csv = spaceReportToCsv(rep); assert.ok(csv.includes("Category block") && csv.includes("Cereal") && csv.split("\n").length === 4);
+  // limits decide the call
+  assert.equal(spaceReport(p, a, { limits: { under: 0, over: -1 } }).rows.every((r) => r.call === "under"), true);
+  assert.equal(spaceReport(p, { ok: false, error: "no_performance" }).error, "no_performance");
+});
+test("this store against stores of the same format: share of sales by category, with the peers that have sales", () => {
+  const { formatCompare, formatCompareToCsv } = fp;
+  const plan = { storeId: "s1", gondolas: [], blocks: [], placements: [] };
+  const stores = [{ id: "s1", name: "Me", format: "Express" }, { id: "s2", format: "express" }, { id: "s3", format: "Express" }, { id: "s4", format: "Express" }, { id: "s5", format: "Express" }, { id: "x1", format: "Warehouse" }, { id: "s6", format: "Express" }];
+  const cat = { a: "Cereal", b: "Pasta" }; const win = { cur: { start: "2026-10-01", end: "2026-12-19" } };
+  const mk = (sid, ua, ub) => [["a", ua], ["b", ub]].map(([pid, u]) => [pid, { weekEnding: "2026-12-12", units: u, price: 1, unitCost: 0.5, storeId: sid }]);
+  const perfX = {}; const put = (rows) => rows.forEach(([pid, r]) => (perfX[pid] ||= []).push(r));
+  put(mk("s1", 70, 30)); put(mk("s2", 50, 50)); put(mk("s3", 50, 50)); put(mk("s4", 50, 50)); put(mk("x1", 90, 10)); put([["a", { weekEnding: "2026-01-01", units: 999, price: 1, unitCost: 0, storeId: "s2" }]]); // s5 and s6 have no sales; the January sale is outside the window
+  const r = formatCompare(plan, { stores, perf: perfX, win, categoryOf: (pid) => cat[pid], spaceRows: [{ name: "cereal", shareSpace: 0.25, feet: 12 }] });
+  assert.ok(r.ok); assert.equal(r.peers, 3); assert.equal(r.format, "Express");
+  const c = r.rows.find((x) => x.category === "Cereal"); assert.ok(Math.abs(c.shareSales - 0.7) < 1e-9 && Math.abs(c.formatShare - 0.5) < 1e-9 && Math.abs(c.diffPts - 20) < 1e-6);
+  assert.equal(c.feet, 12); assert.equal(r.rows.find((x) => x.category === "Pasta").shareSpace, null);
+  assert.equal(formatCompare(plan, { stores, perf: perfX, win, categoryOf: (pid) => cat[pid], minPeers: 4 }).error, "few_peers");
+  assert.equal(formatCompare({ storeId: "zz" }, { stores, perf: perfX, win, categoryOf: () => "x" }).error, "no_store");
+  assert.equal(formatCompare(plan, { stores: [{ id: "s1" }], perf: perfX, win, categoryOf: () => "x" }).error, "no_format");
+  assert.ok(formatCompareToCsv(r).includes("Cereal"));
+});
+
 console.log(`\n${passed} passed`);

@@ -4,7 +4,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from "react"
 import { Plus, Trash2, ArrowLeft, Save, Upload, AlertTriangle, RefreshCw, Check, ZoomIn, ZoomOut, Maximize2, Undo2, Redo2, Printer, X, ChevronDown, ChevronUp, Crosshair, TrendingUp, Download, Lock, Unlock, RotateCw, Move, Copy, Pencil } from "lucide-react";
 import {
   can, canEditPlan, canApprovePlan, resolveStatuses, feetLabel, GONDOLA_KINDS, BLOCK_LEVELS, ROLE_TAGS, gondolaLengthIn, gondolaById, blockById,
-  linkReport, sizeOptions, syncPlacementsFromLibrary, replacePlacementPlanogram, readBlueprint, parseFixtureLabel, blueprintFromImport, newFloorPlan, underlayPathData, sectionRects, setStoreSize, placeEntrance, setEntranceDir, rotateStore, rotateUnderlay, replicateGondolaSet, ENTRANCE_DIRS, ENTRANCE_LABEL, gondolaBox, planBounds, secKey, sectionOwners, sectionsFromSpans,
+  linkReport, sizeOptions, syncPlacementsFromLibrary, replacePlacementPlanogram, readBlueprint, parseFixtureLabel, blueprintFromImport, newFloorPlan, underlayPathData, sectionRects, spaceReport, spaceReportToCsv, formatCompare, formatCompareToCsv, setStoreSize, placeEntrance, setEntranceDir, rotateStore, rotateUnderlay, replicateGondolaSet, ENTRANCE_DIRS, ENTRANCE_LABEL, gondolaBox, planBounds, secKey, sectionOwners, sectionsFromSpans,
   createBlock, addSectionsToBlock, removeSectionsFromBlock, updateBlock, deleteBlock, addPlacement, removePlacement, unplacePlanogram, freeSpans, planFit, firstFit, placePlanogram, updatePlacement, movePlacement,
   starterFixtureDoc, addFixture, gondolaSpecFromFixture, fixtureFromGondola, fixtureDifferences, applyFixtureToGondola, entrySectionWidths, entryLengthIn, gondolaRuns, isDoubleSided, runParentId, setGondolaSides, addEndCap, replicateGondola, analyzeSelection, analysisToCsv, resizeGondolaEnd, setGondolaAngle, ANGLES, ANGLE_LABEL, gondolaFootprint, gondolaFrame, heatMap, HEAT_MEASURES, refsForAisle, refsForGondola, refsForKind, refsForBlock, refsForRange, refsInBox, copyBlockFromPlan, blockSize, blockStats, selectionTotals, effectiveRules, starterDoc, normalizeDoc, neighboursOfBlock, wantedNeighbours, totalsByName, addGondola, removeGondola, updateGondola, setSectionWidth, moveGondola, setGondolaLocked, rotateGondola, addSectionsToGondola, removeSectionsFromGondola, snapIn, validateFloorPlan, scoreLayout, GROCERY_STARTER_RULES, GROCERY_STARTER_GROUPS,
 } from "./lib/floorplan/index.js";
@@ -523,7 +523,7 @@ function PlanList({ rows, stores, user, onOpen, onNew, onDelete, loading, error,
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------
-function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fixDoc, otherPlans = [], onLoadPlan, performance = null, products = [], onFixturesChanged, onBack, onSaved }) {
+function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fixDoc, otherPlans = [], onLoadPlan, performance = null, products = [], productSchema = [], onFixturesChanged, onBack, onSaved }) {
   const [plan, setPlanRaw] = useState(initial);
   const [past, setPast] = useState([]);
   const [future, setFuture] = useState([]);
@@ -679,6 +679,7 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fi
           {canEdit && <button className={btnPrimary} onClick={save} disabled={saving || !dirty}>{saving ? <RefreshCw size={12} className="animate-spin" /> : <Save size={12} />} {dirty ? "Save" : "Saved"}</button>}
         </div>
       </div>
+      {dialog === "report" && canAnalyze && <Dialog title="Space report" xl onClose={() => setDialog(null)}><ReportDialog plan={plan} planograms={planograms} performance={performance} products={products} productSchema={productSchema} stores={stores} weeks={weeks} setWeeks={setWeeks} /></Dialog>}
       {dialog === "store" && <Dialog title="Store size" onClose={() => setDialog(null)}><StoreSizeForm plan={plan} onApply={(r) => { if (!r.ok) { setMsg({ kind: "err", text: ERRORS[r.error] }); return; } setPlan(r.plan); setDialog(null); }} /></Dialog>}
       {dialog === "gondola" && <Dialog title="Add a gondola" onClose={() => setDialog(null)}><AddGondolaForm plan={plan} apply={apply} fixtures={fixtureList} fixtureSaved={!!fixDoc} onDone={() => setDialog(null)} /></Dialog>}
       {dialog === "copyblock" && <Dialog title="Copy a category block from another floor plan" onClose={() => setDialog(null)} wide><CopyBlockFromPlan plan={plan} apply={apply} otherPlans={otherPlans.filter((r) => r.id !== plan.id)} stores={stores} onLoadPlan={onLoadPlan} pickedRefs={pickedRefs} onCopied={(id) => { setActiveId(id); setDialog(null); }} /></Dialog>}
@@ -691,6 +692,7 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fi
         <div className="space-y-2">
           <div className="flex items-center gap-2 no-print">
             {canAnalyze && <button className={`${btnCls} ${tool === "analyze" ? "!bg-sky-50 !border-sky-400" : ""}`} title={plan.storeId ? "Select fixtures or part of a run and analyze the products on them for this store" : "Link this floor plan to a store to analyze it"} disabled={!plan.storeId} onClick={() => setTool(tool === "analyze" ? "select" : "analyze")}><TrendingUp size={12} /> {tool === "analyze" ? "Done analyzing" : "Analyze"}</button>}
+            {canAnalyze && plan.storeId && <button className={btnCls} title="Space against sales for every category block, and this store against stores of the same format" onClick={() => setDialog("report")}>Report</button>}
             {canAnalyze && plan.storeId && <select className="border border-slate-300 rounded px-1.5 py-1 text-xs bg-white" value={overlay} onChange={(e) => setOverlay(e.target.value)} title="Colour every section of the floor by how its products sold in this store" aria-label="Colour the floor by"><option value="">Colour floor by…</option>{HEAT_MEASURES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}</select>}
             {canEdit && (
               <>
@@ -839,11 +841,11 @@ function PlanogramBadge({ l }) {
 }
 
 // A dialog over the page (Escape or the cross closes it). Used for the Add gondola and Add planogram forms, so they don't sit in the side column.
-function Dialog({ title, onClose, children, wide = false }) {
+function Dialog({ title, onClose, children, wide = false, xl = false }) {
   useEffect(() => { const k = (e) => { if (e.key === "Escape") onClose(); }; window.addEventListener("keydown", k, true); return () => window.removeEventListener("keydown", k, true); }, [onClose]);
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/30 flex items-start justify-center pt-16 px-3 no-print" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className={`bg-white rounded-lg shadow-xl border border-slate-200 w-full ${wide ? "max-w-2xl" : "max-w-lg"} max-h-[78vh] overflow-auto`}>
+      <div className={`bg-white rounded-lg shadow-xl border border-slate-200 w-full ${xl ? "max-w-5xl" : wide ? "max-w-2xl" : "max-w-lg"} max-h-[78vh] overflow-auto`}>
         <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-100 sticky top-0 bg-white z-10"><h3 className="font-bold text-slate-800 text-sm">{title}</h3><button className="text-slate-400 hover:text-slate-700" onClick={onClose} title="Close"><X size={16} /></button></div>
         <div className="p-4">{children}</div>
       </div>
@@ -1028,6 +1030,71 @@ function AnalysisPanel({ plan, planograms, performance, products, refs, weeks, s
             </div>)}
           <button className={btnCls + " !py-0.5"} onClick={download}><Download size={11} /> Download table (CSV)</button>
           <p className="text-[10px] text-slate-400">A product's sales are shared across every place it sits on this floor plan, so nothing is counted twice. Index compares sales per foot with the average for the products on this plan.</p>
+        </>)}
+    </div>
+  );
+}
+
+// Space against sales for the whole floor plan, by category block, and this store against stores of the same format.
+const CALL_TXT = { under: ["Under-spaced", "bg-green-100 text-green-800"], over: ["Over-spaced", "bg-amber-100 text-amber-800"], ok: ["In balance", "bg-slate-100 text-slate-600"], no_data: ["No planogram", "bg-slate-100 text-slate-400"] };
+function ReportDialog({ plan, planograms, performance, products, productSchema, stores, weeks, setWeeks }) {
+  const [tab, setTab] = useState("space");
+  const [sameRetailer, setSameRetailer] = useState(false);
+  const names = useMemo(() => new Map((products || []).map((p) => [p.id, p.name || p.description || p.upc || p.id])), [products]);
+  const catField = useMemo(() => (productSchema || []).find((f) => String(f.label).trim().toLowerCase() === "category")?.id, [productSchema]);
+  const catOf = useMemo(() => { const m = new Map((products || []).map((p) => [p.id, (catField && p.attributes?.[catField]) || ""])); return (pid) => m.get(pid) || ""; }, [products, catField]);
+  const a = useMemo(() => { const all = gondolaRuns(plan).flatMap((g) => g.sections.map((_, i) => ({ gondolaId: g.id, idx: i }))); return analyzeSelection(plan, { planograms, perf: performance, productNames: names, refs: all, weeks }); }, [plan, planograms, performance, names, weeks]);
+  const rep = useMemo(() => (a?.ok ? spaceReport(plan, a) : null), [plan, a]);
+  const fc = useMemo(() => (a?.ok ? formatCompare(plan, { stores, perf: performance, win: a.window, categoryOf: catOf, spaceRows: rep?.rows || [], sameRetailer }) : null), [plan, a, stores, performance, catOf, rep, sameRetailer]);
+  const save = (text, name) => { const blob = new Blob([text], { type: "text/csv" }); const url = URL.createObjectURL(blob); const el = document.createElement("a"); el.href = url; el.download = `${plan.name || "floor-plan"}-${name}.csv`; el.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); };
+  if (!plan.storeId) return <p className="text-sm text-slate-600">Link this floor plan to a store first. The report uses that store's sales.</p>;
+  if (!a?.ok) return <p className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">There is no sales data for this store yet.</p>;
+  const pct = (x) => (x == null ? "–" : `${num1(x * 100)}%`);
+  return (
+    <div className="space-y-3" data-testid="report-dialog">
+      <div className="flex items-center gap-2 text-xs flex-wrap">
+        <button className={`${btnCls} ${tab === "space" ? "!bg-sky-50 !border-sky-400" : ""}`} onClick={() => setTab("space")}>Space against sales</button>
+        <button className={`${btnCls} ${tab === "format" ? "!bg-sky-50 !border-sky-400" : ""}`} onClick={() => setTab("format")}>Against the same format</button>
+        <span className="ml-auto text-slate-500">Last</span>
+        <select className="border border-slate-300 rounded px-1 py-0.5 text-xs" value={weeks} onChange={(e) => setWeeks(Number(e.target.value))}>{[4, 13, 26, 52].map((w) => <option key={w} value={w}>{w} weeks</option>)}</select>
+      </div>
+      <p className="text-[11px] text-slate-400">Weeks ending {a.window.cur.start} to {a.window.cur.end}, compared with the {a.window.weeks} weeks before. Feet are as placed on the floor plan.</p>
+      {tab === "space" && rep && (
+        <>
+          <p className="text-xs text-slate-600">Index is a block's share of sales divided by its share of space, times 100. At {rep.limits.under} or more it earns more than the space it has; at {rep.limits.over} or less it holds more space than it earns. "Feet to match" shows where the same total would put each block if space followed sales. It is a guide for a conversation, not a recommendation: it ignores fixtures, adjacency and what a block is for.</p>
+          {(rep.underspaced.length > 0 || rep.overspaced.length > 0) && (
+            <div className="grid sm:grid-cols-2 gap-2 text-xs">
+              <div className="border border-green-200 bg-green-50 rounded p-2"><div className="font-semibold text-green-800">Under-spaced</div>{rep.underspaced.length ? rep.underspaced.map((r) => <div key={r.name} className="flex justify-between"><span>{r.name}</span><span>index {Math.round(r.index)} · +{num1(r.balanceFt)} ft</span></div>) : <div className="text-slate-500">None</div>}</div>
+              <div className="border border-amber-200 bg-amber-50 rounded p-2"><div className="font-semibold text-amber-800">Over-spaced</div>{rep.overspaced.length ? rep.overspaced.map((r) => <div key={r.name} className="flex justify-between"><span>{r.name}</span><span>index {Math.round(r.index)} · {num1(r.balanceFt)} ft</span></div>) : <div className="text-slate-500">None</div>}</div>
+            </div>)}
+          <div className="overflow-auto"><table className="w-full text-xs"><thead><tr className="text-left text-slate-400">{["Category block", "Feet", "% space", "Sales", "% sales", "Index", "", "Feet to match", "Sales / ft", "Margin", "Trend"].map((h, i) => <th key={i} className={`font-semibold pb-1 ${i > 0 && i !== 6 ? "text-right" : ""}`}>{h}</th>)}</tr></thead>
+            <tbody>{rep.rows.map((r) => (<tr key={r.name} className="border-t border-slate-100">
+              <td className="py-1 pr-2 font-medium">{r.name}{r.blocks > 1 ? <span className="text-slate-400 font-normal"> ({r.blocks} blocks)</span> : null}{r.estimate ? <span className="text-amber-700" title="Part of this is an estimate: planogram sections do not line up with the physical sections"> ~</span> : null}</td>
+              <td className="text-right">{num1(r.feet)}</td><td className="text-right">{pct(r.shareSpace)}</td><td className="text-right">{money(r.sales)}</td><td className="text-right">{pct(r.shareSales)}</td>
+              <td className="text-right font-semibold">{r.index == null ? "–" : Math.round(r.index)}</td>
+              <td className="pl-2"><span className={`px-1.5 py-0.5 rounded text-[10px] ${CALL_TXT[r.call][1]}`}>{CALL_TXT[r.call][0]}</span></td>
+              <td className="text-right">{r.balanceFt == null ? "–" : `${r.balanceFt > 0 ? "+" : ""}${num1(r.balanceFt)}`}</td><td className="text-right">{money(r.salesPerFt)}</td><td className="text-right">{num1(r.marginPct)}%</td><td className="text-right">{trendTxt(r.trendPct)}</td>
+            </tr>))}</tbody>
+            <tfoot><tr className="border-t border-slate-300 font-semibold"><td className="py-1">Total</td><td className="text-right">{num1(rep.totalFeet)}</td><td /><td className="text-right">{money(rep.totalSales)}</td><td colSpan={7} /></tr></tfoot></table></div>
+          <button className={btnCls + " !py-0.5"} onClick={() => save(spaceReportToCsv(rep), "space-report")}><Download size={11} /> Download table (CSV)</button>
+        </>)}
+      {tab === "format" && fc && (
+        <>
+          {!fc.ok && (
+            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">{fc.error === "no_format" ? `${fc.store?.name || "This store"} has no format set in the Store Library, so there is nothing to compare it with.` : fc.error === "few_peers" ? `Only ${fc.peers} other ${fc.store.format} store${fc.peers === 1 ? " has" : "s have"} sales in these weeks. A comparison needs at least ${fc.minPeers}.` : fc.error === "no_store" ? "This floor plan's store is not in the Store Library." : "There is no sales data for this store in these weeks."}</p>)}
+          {fc.ok && (
+            <>
+              <div className="flex items-center gap-3 text-xs flex-wrap"><span className="text-slate-600"><b>{fc.store.name}</b> against the average of <b>{fc.peers}</b> other {fc.format} stores that sold in these weeks.</span>
+                {(stores || []).some((s) => s.retailer) && <label className="flex items-center gap-1 text-slate-500"><input type="checkbox" checked={sameRetailer} onChange={(e) => setSameRetailer(e.target.checked)} /> Same banner only</label>}</div>
+              <p className="text-xs text-slate-600">Each store's sales are split by category, so size does not matter: it shows how much of its business each category is here compared with stores like it. A category well below its peers may be under-ranged or under-spaced; well above may be a local strength. It does not say why.</p>
+              <div className="overflow-auto"><table className="w-full text-xs"><thead><tr className="text-left text-slate-400">{["Category", "Sales", "% of this store", "% format average", "Difference", "", "% of space", "Feet"].map((h, i) => <th key={i} className={`font-semibold pb-1 ${i > 0 && i !== 5 ? "text-right" : ""}`}>{h}</th>)}</tr></thead>
+                <tbody>{fc.rows.map((r) => { const d = r.diffPts; const w = Math.min(50, Math.abs(d) * 2.5); return (<tr key={r.category} className="border-t border-slate-100">
+                  <td className="py-1 pr-2 font-medium">{r.category}</td><td className="text-right">{money(r.sales)}</td><td className="text-right">{pct(r.shareSales)}</td><td className="text-right">{pct(r.formatShare)}</td>
+                  <td className={`text-right font-semibold ${d > 1 ? "text-green-700" : d < -1 ? "text-red-700" : "text-slate-500"}`}>{d > 0 ? "+" : ""}{num1(d)} pts</td>
+                  <td className="w-28 px-2"><div className="relative h-2 bg-slate-100 rounded"><div className="absolute top-0 bottom-0 w-px bg-slate-400 left-1/2" /><div className={`absolute top-0 bottom-0 rounded ${d >= 0 ? "bg-green-500" : "bg-red-500"}`} style={d >= 0 ? { left: "50%", width: `${w}%` } : { right: "50%", width: `${w}%` }} /></div></td>
+                  <td className="text-right">{pct(r.shareSpace)}</td><td className="text-right">{r.feet == null ? "–" : num1(r.feet)}</td></tr>); })}</tbody></table></div>
+              <button className={btnCls + " !py-0.5"} onClick={() => save(formatCompareToCsv(fc), "format-compare")}><Download size={11} /> Download table (CSV)</button>
+            </>)}
         </>)}
     </div>
   );
@@ -1339,7 +1406,7 @@ function AddGondolaForm({ plan, apply, fixtures = [], fixtureSaved = false, onDo
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------
-export default function FloorPlanningModule({ role, userId, stores = [], planograms = [], performance = null, products = [] }) {
+export default function FloorPlanningModule({ role, userId, stores = [], planograms = [], performance = null, products = [], productSchema = [] }) {
   const user = useMemo(() => ({ role, id: userId }), [role, userId]);
   const [view, setView] = useState("list"); // list | new | editor | rules
   const [fixDoc, setFixDoc] = useState(null); // saved fixture library (null: none saved yet, starter fixtures are offered)
@@ -1386,7 +1453,7 @@ export default function FloorPlanningModule({ role, userId, stores = [], planogr
       {view === "fixtures" && <FixtureLibrary role={role} userId={userId} onBack={() => setView("list")} onChanged={setFixDoc} />}
       {view === "rules" && <AdjacencyRules role={role} userId={userId} stores={stores} onBack={() => setView("list")} onChanged={setAdjDoc} />}
       {view === "new" && <NewPlanFlow stores={stores} blueprints={blueprints} onCreate={create} onCancel={() => setView("list")} />}
-      {view === "editor" && opened && <Editor key={opened.plan.id} initial={opened.plan} isNew={opened.isNew} underlay={opened.underlay} user={user} stores={stores} planograms={planograms} adjDoc={adjDoc} fixDoc={fixDoc} otherPlans={rows} onLoadPlan={loadFloorPlan} performance={performance} products={products} onFixturesChanged={setFixDoc} onBack={() => { setView("list"); setOpened(null); reload(); }} onSaved={() => reload()} />}
+      {view === "editor" && opened && <Editor key={opened.plan.id} initial={opened.plan} isNew={opened.isNew} underlay={opened.underlay} user={user} stores={stores} planograms={planograms} adjDoc={adjDoc} fixDoc={fixDoc} otherPlans={rows} onLoadPlan={loadFloorPlan} performance={performance} products={products} productSchema={productSchema} onFixturesChanged={setFixDoc} onBack={() => { setView("list"); setOpened(null); reload(); }} onSaved={() => reload()} />}
     </div>
   );
 }

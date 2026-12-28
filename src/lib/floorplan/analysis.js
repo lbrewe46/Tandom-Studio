@@ -9,7 +9,7 @@
 //     and the plan's total equals the sales of the products on it.
 //  3. A selection is any set of physical sections; its figures are the sum over those sections.
 import { gondolaRuns, gondolaById, runParentId, gondolaFrame } from "./model.js";
-import { blockSections, layoutPlacements } from "./geometry.js";
+import { blockSections, layoutPlacements, blockLengthIn } from "./geometry.js";
 import { secKey, sectionRects, gondolaBox, polysOverlap } from "./editor.js";
 
 const DAY = 86400000;
@@ -251,4 +251,89 @@ export function facingGondolas(plan, gondolaId, maxAisleIn = 120) {
 }
 export function refsForAisle(plan, gondolaId, maxAisleIn) {
   return [gondolaId, ...facingGondolas(plan, gondolaId, maxAisleIn)].flatMap((id) => refsForGondola(plan, id, "both"));
+}
+
+// ---------- report: space against sales, by category block ----------
+// a = analyzeSelection(...) over the whole plan. One row per block name (two blocks called "Cereal" are one row). The index compares a block's share of
+// sales with its share of space: above 115 it earns more than the space it has, below 85 it holds more space than it earns.
+export const REPORT_LIMITS = { under: 115, over: 85 };
+export function spaceReport(plan, a, { limits = REPORT_LIMITS } = {}) {
+  if (!a?.ok) return a;
+  const by = new Map();
+  for (const b of plan.blocks || []) {
+    const key = (b.name || "(unnamed)").trim();
+    const r = by.get(key) || { name: key, level: b.level || "category", blocks: 0, feet: 0, sales: 0, units: 0, profit: 0, priorSales: 0, planograms: 0, estimate: false };
+    r.blocks++; r.feet += blockLengthIn(plan, b) / 12; by.set(key, r);
+  }
+  for (const p of a.placements) {
+    const r = by.get((p.blockName || "(unnamed)").trim()); if (!r) continue;
+    r.sales += p.sales; r.units += p.units; r.profit += p.profit; r.priorSales += p.priorSales || 0; r.planograms++; r.estimate = r.estimate || !!p.estimate;
+  }
+  const rows = [...by.values()];
+  const totalFeet = sum(rows.map((r) => r.feet)), totalSales = sum(rows.map((r) => r.sales)), totalProfit = sum(rows.map((r) => r.profit));
+  for (const r of rows) {
+    r.shareSpace = totalFeet > 0 ? r.feet / totalFeet : 0; r.shareSales = totalSales > 0 ? r.sales / totalSales : 0;
+    r.shareProfit = totalProfit > 0 ? r.profit / totalProfit : 0;
+    r.index = r.shareSpace > 0 && r.planograms > 0 ? (r.shareSales / r.shareSpace) * 100 : null;
+    r.salesPerFt = r.feet > 0 ? r.sales / r.feet : 0; r.profitPerFt = r.feet > 0 ? r.profit / r.feet : 0;
+    r.marginPct = r.sales > 0 ? (r.profit / r.sales) * 100 : 0;
+    r.trendPct = r.priorSales > 0 ? ((r.sales - r.priorSales) / r.priorSales) * 100 : null;
+    r.call = r.index == null ? "no_data" : r.index >= limits.under ? "under" : r.index <= limits.over ? "over" : "ok";
+    // the feet this block would hold if space followed sales (a guide, not a plan: the total stays the same)
+    r.balanceFt = r.index == null ? null : Math.round((r.shareSales * totalFeet - r.feet) * 10) / 10;
+  }
+  rows.sort((x, y) => y.sales - x.sales);
+  return { ok: true, window: a.window, rows, totalFeet, totalSales, totalProfit, underspaced: rows.filter((r) => r.call === "under").sort((x, y) => y.balanceFt - x.balanceFt), overspaced: rows.filter((r) => r.call === "over").sort((x, y) => x.balanceFt - y.balanceFt), limits };
+}
+export function spaceReportToCsv(rep) {
+  if (!rep?.ok) return "";
+  const r2 = (x) => (x == null || !Number.isFinite(x) ? "" : Math.round(x * 100) / 100);
+  const head = ["Category block", "Level", "Feet", "% of space", "Sales", "% of sales", "Index", "Call", "Feet to match sales", "Sales per foot", "Profit", "Margin %", "Trend %", "Planograms", "Estimate"];
+  const CALL = { under: "Under-spaced", over: "Over-spaced", ok: "In balance", no_data: "No planogram" };
+  const rows = rep.rows.map((r) => [r.name, r.level, r2(r.feet), r2(r.shareSpace * 100), r2(r.sales), r2(r.shareSales * 100), r2(r.index), CALL[r.call], r2(r.balanceFt), r2(r.salesPerFt), r2(r.profit), r2(r.marginPct), r2(r.trendPct), r.planograms, r.estimate ? "yes" : ""]);
+  return [`Weeks ending ${rep.window.cur.start} to ${rep.window.cur.end} (compared with ${rep.window.prior.start} to ${rep.window.prior.end})`, head, ...rows].map((r) => (Array.isArray(r) ? r.map(csvCell).join(",") : csvCell(r))).join("\n");
+}
+
+// ---------- report: this store against stores of the same format ----------
+// One pass over the performance data: sales by store and category inside the window, for just the stores asked about.
+export function salesByStoreCategory(perf, storeIds, win, categoryOf) {
+  const out = new Map(); const ids = new Set(storeIds);
+  for (const [pid, recs] of Object.entries(perf || {})) {
+    const cat = categoryOf(pid); if (!cat) continue;
+    for (const r of recs || []) {
+      if (!ids.has(r.storeId) || r.weekEnding < win.cur.start || r.weekEnding > win.cur.end) continue;
+      let m = out.get(r.storeId); if (!m) { m = new Map(); out.set(r.storeId, m); }
+      m.set(cat, (m.get(cat) || 0) + (Number(r.units) || 0) * (Number(r.price) || 0));
+    }
+  }
+  return out;
+}
+// stores: the store library ({ id, name, format, retailer }). categoryOf(productId) -> category name. Peers are the other stores with the same format
+// that have sales in the window (the same retailer only when sameRetailer is true). spaceRows: rows of spaceReport, to show space beside sales.
+export function formatCompare(plan, { stores = [], perf, win, categoryOf, spaceRows = [], sameRetailer = false, minPeers = 3 } = {}) {
+  const me = stores.find((s) => s.id === plan.storeId); if (!me) return { ok: false, error: "no_store" };
+  if (!me.format) return { ok: false, error: "no_format", store: me };
+  const peers = stores.filter((s) => s.id !== me.id && String(s.format || "").toLowerCase() === String(me.format).toLowerCase() && (!sameRetailer || s.retailer === me.retailer));
+  const sales = salesByStoreCategory(perf, [me.id, ...peers.map((s) => s.id)], win, categoryOf);
+  const mine = sales.get(me.id); if (!mine) return { ok: false, error: "no_performance", store: me };
+  const total = (m) => sum([...m.values()]);
+  const live = peers.filter((s) => sales.get(s.id) && total(sales.get(s.id)) > 0);
+  if (live.length < minPeers) return { ok: false, error: "few_peers", store: me, peers: live.length, minPeers };
+  const cats = new Set([...mine.keys()]); for (const s of live) for (const c of sales.get(s.id).keys()) cats.add(c);
+  const space = new Map(spaceRows.map((r) => [r.name.toLowerCase(), r]));
+  const myTotal = total(mine);
+  const rows = [...cats].map((c) => {
+    const my = (mine.get(c) || 0) / myTotal;
+    const shares = live.map((s) => { const m = sales.get(s.id); return (m.get(c) || 0) / total(m); }).sort((a, b) => a - b);
+    const avg = sum(shares) / shares.length, med = shares[Math.floor(shares.length / 2)];
+    const sp = space.get(c.toLowerCase()) || null;
+    return { category: c, sales: mine.get(c) || 0, shareSales: my, formatShare: avg, formatMedian: med, diffPts: (my - avg) * 100, relative: avg > 0 ? my / avg : null, shareSpace: sp ? sp.shareSpace : null, feet: sp ? sp.feet : null };
+  }).sort((a, b) => b.sales - a.sales);
+  return { ok: true, store: me, format: me.format, peers: live.length, rows, scope: sameRetailer ? "retailer" : "all" };
+}
+export function formatCompareToCsv(c) {
+  if (!c?.ok) return "";
+  const r2 = (x) => (x == null || !Number.isFinite(x) ? "" : Math.round(x * 100) / 100);
+  const head = ["Category", "Sales", "% of this store's sales", `% of sales, average of ${c.peers} ${c.format} stores`, "Difference (points)", "% of space (this plan)", "Feet"];
+  return [head, ...c.rows.map((r) => [r.category, r2(r.sales), r2(r.shareSales * 100), r2(r.formatShare * 100), r2(r.diffPts), r2(r.shareSpace == null ? null : r.shareSpace * 100), r2(r.feet)])].map((r) => r.map(csvCell).join(",")).join("\n");
 }

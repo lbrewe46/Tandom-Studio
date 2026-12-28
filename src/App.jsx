@@ -895,16 +895,48 @@ function AttributeChips({ columns, entity }) {
   return <div className="flex flex-wrap gap-1 mt-1.5">{chips.map(([l, v]) => <span key={l} className="text-[10px] rounded-full px-2 py-0.5 bg-slate-100 text-slate-600 border border-slate-200">{l}: {v}</span>)}</div>;
 }
 
-function SchemaEditor({ title, schema, onChange, max }) {
+// A field name is a duplicate when it matches (ignoring case and spacing) another field already defined or a built-in field of the record.
+const fieldKey = (l) => String(l ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+function duplicateFieldReason(label, schema, reserved = [], exceptId = null) {
+  const k = fieldKey(label);
+  if (!k) return null;
+  if ((reserved || []).some((r) => fieldKey(r) === k)) return `"${String(label).trim()}" is already a built-in field, so it can't be added as an attribute.`;
+  if ((schema || []).some((f) => f.id !== exceptId && fieldKey(f.label) === k)) return `There is already a field called "${String(label).trim()}".`;
+  return null;
+}
+// Field name box: a rename is applied when you leave the box or press Enter, and refused if it repeats another name.
+function FieldNameInput({ field, schema, reserved, onRename }) {
+  const [text, setText] = useState(field.label);
+  const [err, setErr] = useState("");
+  useEffect(() => { setText(field.label); }, [field.label]);
+  const commit = () => {
+    const t = text.trim();
+    if (!t || t === field.label) { setText(field.label); setErr(""); return; }
+    const why = duplicateFieldReason(t, schema, reserved, field.id);
+    if (why) { setErr(why); setText(field.label); return; }
+    setErr(""); onRename(t);
+  };
+  return (
+    <div className="flex-1 min-w-0">
+      <input className="w-full bg-transparent text-sm font-medium text-slate-700 focus:outline-none" value={text} onChange={(e) => { setText(e.target.value); setErr(""); }} onBlur={commit} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />
+      {err && <div className="text-[11px] text-red-600" role="alert">{err}</div>}
+    </div>
+  );
+}
+
+function SchemaEditor({ title, schema, onChange, max, reserved = [] }) {
   const [draft, setDraft] = useState({ label: "", type: "text", options: "" });
+  const dupDraft = duplicateFieldReason(draft.label, schema, reserved);
 
   const addField = () => {
-    if (!draft.label.trim()) return;
+    if (!draft.label.trim() || dupDraft) return;
     onChange([...schema, { id: uid("f"), label: draft.label.trim(), type: draft.type, options: draft.options }]);
     setDraft({ label: "", type: "text", options: "" });
   };
   const removeField = (id) => onChange(schema.filter((f) => f.id !== id));
   const updateField = (id, patch) => onChange(schema.map((f) => (f.id === id ? { ...f, ...patch } : f)));
+  // Fields saved before this check existed may already repeat a built-in field or each other. They are flagged so they can be removed.
+  const clashes = new Map(schema.map((f) => [f.id, duplicateFieldReason(f.label, schema.filter((x) => x.id !== f.id && schema.indexOf(x) < schema.indexOf(f)), reserved)]));
 
   return (
     <div className="bg-white rounded-lg border border-slate-200 p-5">
@@ -914,17 +946,15 @@ function SchemaEditor({ title, schema, onChange, max }) {
       </div>
       <p className="text-sm text-slate-500 mb-4">
         Define the characteristic fields your team tracks. Up to {max} fields are supported; add only what you need.
+        {reserved.length > 0 && <> Built-in fields ({reserved.join(", ")}) are already on the form and can't be added again.</>}
       </p>
 
       <div className="space-y-2 mb-4 max-h-72 overflow-y-auto pr-1">
         {schema.length === 0 && <p className="text-sm text-slate-400 italic">No fields defined yet.</p>}
         {schema.map((f) => (
-          <div key={f.id} className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5">
-            <input
-              className="flex-1 bg-transparent text-sm font-medium text-slate-700 focus:outline-none"
-              value={f.label}
-              onChange={(e) => updateField(f.id, { label: e.target.value })}
-            />
+          <div key={f.id} className={`flex items-center gap-2 border rounded-md px-2.5 py-1.5 ${clashes.get(f.id) ? "bg-red-50 border-red-300" : "bg-slate-50 border-slate-200"}`}>
+            <FieldNameInput field={f} schema={schema} reserved={reserved} onRename={(label) => updateField(f.id, { label })} />
+            {clashes.get(f.id) && <span className="text-[11px] text-red-600 shrink-0" title={clashes.get(f.id)}>Duplicate: remove this one</span>}
             <select
               className="text-xs rounded border border-slate-200 bg-white px-1.5 py-1"
               value={f.type}
@@ -968,10 +998,11 @@ function SchemaEditor({ title, schema, onChange, max }) {
           <option value="boolean">Yes / No</option>
           <option value="select">Dropdown</option>
         </select>
-        <button className={btnPrimary} disabled={schema.length >= max || !draft.label.trim()} onClick={addField}>
+        <button className={btnPrimary} disabled={schema.length >= max || !draft.label.trim() || !!dupDraft} onClick={addField}>
           <Plus size={14} /> Add
         </button>
       </div>
+      {dupDraft && <p className="text-xs text-red-600 mt-1.5" role="alert">{dupDraft}</p>}
     </div>
   );
 }
@@ -16115,7 +16146,7 @@ function AppContent({ session }) {
           </div>
         </div>
         <div className="p-6 max-w-[1600px] mx-auto">
-          <FloorPlanningModule role={userRole} userId={session?.user?.id} stores={stores} planograms={planograms} performance={performance} products={products} />
+          <FloorPlanningModule role={userRole} userId={session?.user?.id} stores={stores} planograms={planograms} performance={performance} products={products} productSchema={productSchema} />
         </div>
       </div>
     );
@@ -16557,10 +16588,10 @@ function AppContent({ session }) {
               </p>
             </div>
 
-            <SchemaEditor title="Product Attribute Fields" schema={productSchema} onChange={updateProductSchema} max={200} />
-            <SchemaEditor title="Fixture Attribute Fields" schema={fixtureSchema} onChange={updateFixtureSchema} max={50} />
-            <SchemaEditor title="Planogram Attribute Fields" schema={planogramSchema} onChange={updatePlanogramSchema} max={100} />
-            <SchemaEditor title="Store Attribute Fields" schema={storeSchema} onChange={updateStoreSchema} max={100} />
+            <SchemaEditor title="Product Attribute Fields" schema={productSchema} onChange={updateProductSchema} max={200} reserved={["Name", "Product Name", "SKU", "Item #", "Width", "Height", "Depth"]} />
+            <SchemaEditor title="Fixture Attribute Fields" schema={fixtureSchema} onChange={updateFixtureSchema} max={50} reserved={["Name", "Fixture Name", "Fixture Type", "Type"]} />
+            <SchemaEditor title="Planogram Attribute Fields" schema={planogramSchema} onChange={updatePlanogramSchema} max={100} reserved={["Name", "Planogram Name", "Category", "Department", "Cluster", "Event Date", "Width", "Height", "Depth"]} />
+            <SchemaEditor title="Store Attribute Fields" schema={storeSchema} onChange={updateStoreSchema} max={100} reserved={["Name", "Store Name", "Store Number", "Retailer", "Address", "Region", "Cluster", "Format", "Sq Footage", "Square Footage", "Status"]} />
 
             <div className="bg-white rounded-lg border border-slate-200 p-4 mt-6">
               <h3 className="text-sm font-semibold text-slate-800 mb-1 flex items-center gap-1.5"><Sparkles size={15} className="text-amber-500" /> Reset Drafting Thresholds</h3>
