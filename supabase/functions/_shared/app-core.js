@@ -471,7 +471,7 @@ const HELP_SECTIONS = [
     id: "multiSelect",
     title: "Multi-Select & Group Move",
     blocks: [
-      { type: "p", text: "Hold **Ctrl** (**Cmd** on Mac) and drag anywhere in a section to draw a selection box. Anything the box touches gets selected:" },
+      { type: "p", text: "Click the **grid** button next to Undo/Redo to turn on **Select multiple**, then drag anywhere in a section to draw a selection box (or hold **Ctrl**, **Cmd** or **Shift** and drag, without turning it on). **Ctrl+click** (or Cmd or Shift+click) on a product adds it to the selection, or takes it out if it is already selected. Anything the box touches gets selected:" },
       { type: "ul", items: [
         "Individual products, on any fixture — a shelf or a pegboard.",
         "Whole fixture bars — shelves and pegboards — if the box touches the bar itself.",

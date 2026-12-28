@@ -4464,7 +4464,7 @@ const HELP_SECTIONS = [
     id: "multiSelect",
     title: "Multi-Select & Group Move",
     blocks: [
-      { type: "p", text: "Hold **Ctrl** (**Cmd** on Mac) and drag anywhere in a section to draw a selection box. Anything the box touches gets selected:" },
+      { type: "p", text: "Click the **grid** button next to Undo/Redo to turn on **Select multiple**, then drag anywhere in a section to draw a selection box (or hold **Ctrl**, **Cmd** or **Shift** and drag, without turning it on). **Ctrl+click** (or Cmd or Shift+click) on a product adds it to the selection, or takes it out if it is already selected. Anything the box touches gets selected:" },
       { type: "ul", items: [
         "Individual products, on any fixture — a shelf or a pegboard.",
         "Whole fixture bars — shelves and pegboards — if the box touches the bar itself.",
@@ -7180,6 +7180,10 @@ const LinkedProductContext = React.createContext(null);
 let lastProductPressAt = 0;
 // When a Ctrl/Cmd lasso last finished. The mouse-up of a drag is followed by a click on the section, which would clear the group just picked.
 let lastLassoAt = 0;
+// Select-multiple mode (the toolbar button): while on, a plain drag lassoes instead of dragging a product. Ctrl, Cmd or Shift+drag does the
+// same without the mode. Module-level because the shelf, product and section handlers all need it.
+let lassoModeOn = false;
+const isLassoGesture = (e) => lassoModeOn || e.ctrlKey || e.metaKey || e.shiftKey;
 // Which part of the selected placement is selected: the base stack, or the cap on top of it (a separate product when capped with another item).
 const SelectedPartContext = React.createContext(null);
 
@@ -7254,7 +7258,7 @@ function ProductBox({ box, scale, selected, groupSelected, onSelect, metrics, sc
   const renderUnit = (layer) => (
     <div key={layer} className="absolute left-0" style={{ bottom: layer * footprintHpx, width: footprintWpx, height: footprintHpx }}>
       <div
-        draggable={!readOnly}
+        draggable={!readOnly && !lassoModeOn}
         // a product is natively draggable (HTML5 DnD) unconditionally, which — if a Ctrl/Cmd+drag
         // for rubberband-select happens to start on/over a product, as it usually will on a
         // tightly-packed shelf — hijacks the gesture into a native drag before our own
@@ -7262,7 +7266,7 @@ function ProductBox({ box, scale, selected, groupSelected, onSelect, metrics, sc
         // the native drag start specifically while Ctrl/Cmd is held lets the mousedown fall
         // through normally instead, so the section's rubberband handler gets it.
         onMouseDown={readOnly ? undefined : (e) => {
-          if (e.ctrlKey || e.metaKey) { e.preventDefault(); return; }
+          if (isLassoGesture(e)) { e.preventDefault(); return; }
           if (e.button === 0) { lastProductPressAt = Date.now(); onSelect(placement.id); }
         }}
         onDragStart={readOnly ? undefined : (e) => { e.stopPropagation(); onDragStartPlacement(e, placement); }}
@@ -7315,7 +7319,7 @@ function ProductBox({ box, scale, selected, groupSelected, onSelect, metrics, sc
       {cap && Array.from({ length: cap.count }, (_, ci) => (
         <div
           key={"cap" + ci}
-          onMouseDown={readOnly ? undefined : (e) => { if (e.button === 0 && !(e.ctrlKey || e.metaKey)) { e.stopPropagation(); lastProductPressAt = Date.now(); onSelect(placement.id, "cap"); } }}
+          onMouseDown={readOnly ? undefined : (e) => { if (e.button === 0 && !isLassoGesture(e)) { e.stopPropagation(); lastProductPressAt = Date.now(); onSelect(placement.id, "cap"); } }}
           onClick={readOnly ? undefined : (e) => { e.stopPropagation(); if (Date.now() - lastLassoAt < 400) return; onSelect(placement.id, "cap"); }}
           className={`absolute flex items-center justify-center overflow-hidden border ${capSelected ? "border-2 border-solid ring-2 ring-amber-500 border-amber-500" : "border-dashed border-slate-500"} ${readOnly ? "" : "cursor-pointer"}`}
           style={{ pointerEvents: "auto", left: (footprintWpx - capWpx) / 2, width: capWpx, height: capUnitHpx, bottom: footprintHpx * highCount + ci * capUnitHpx, background: capImg ? "#fff" : hashColor(cap.product.name) }}
@@ -7357,6 +7361,15 @@ function FixtureBar({
   const [dropHover, setDropHover] = useState(false);
   const [draggingPlacementId, setDraggingPlacementId] = useState(null);
   const [dropInsertIndex, setDropInsertIndex] = useState(null);
+  // The faded "being dragged" look is cleared by the browser's dragend, but that never reaches a product that was moved (its box is
+  // rebuilt by the drop), which left it faded. Clear it on any drop or drag end anywhere, and whenever this shelf's products change.
+  useEffect(() => {
+    if (!draggingPlacementId) return undefined;
+    const clear = () => setDraggingPlacementId(null);
+    window.addEventListener("drop", clear, true); window.addEventListener("dragend", clear, true);
+    return () => { window.removeEventListener("drop", clear, true); window.removeEventListener("dragend", clear, true); };
+  }, [draggingPlacementId]);
+  useEffect(() => { setDraggingPlacementId(null); }, [fx.placements]);
   const [dropArrowXIn, setDropArrowXIn] = useState(0);
   const [liveNotchY, setLiveNotchY] = useState(fx.notchY);
   // the "Xin left" pill is only worth showing when the planner's actually looking at THIS shelf
@@ -7414,7 +7427,7 @@ function FixtureBar({
   };
 
   const handleDown = (e) => {
-    if (e.ctrlKey || e.metaKey) return; // let it bubble up to the section for rubberband-select
+    if (isLassoGesture(e)) return; // let it bubble up to the section for rubberband-select
     e.stopPropagation();
     e.preventDefault();
     dragRef.current = { startClientY: e.clientY, startNotch: fx.notchY, currentNotch: fx.notchY, moved: false };
@@ -7699,7 +7712,7 @@ function PegboardPanel({
     }
   };
   const handleDown = (e) => {
-    if (e.ctrlKey || e.metaKey) return; // let it bubble up to the section for rubberband-select
+    if (isLassoGesture(e)) return; // let it bubble up to the section for rubberband-select
     e.stopPropagation();
     e.preventDefault();
     dragRef.current = { startClientY: e.clientY, startNotch: fx.notchY, currentNotch: fx.notchY, moved: false };
@@ -8108,7 +8121,20 @@ function SectionColumn({
   return (
     <div className="flex flex-col shrink-0" style={{ width: section.width * scale }}>
       <div
-        onMouseDown={readOnly ? undefined : (e) => { if (e.ctrlKey || e.metaKey) handleRubberDown(e); }}
+        onMouseDown={readOnly ? undefined : (e) => { if (e.button === 0 && isLassoGesture(e)) handleRubberDown(e); }}
+        onContextMenu={readOnly ? undefined : (e) => { if (e.ctrlKey && rubberRef.current) e.preventDefault(); }}
+        onClickCapture={readOnly ? undefined : (e) => {
+          // Ctrl/Cmd/Shift+click adds a product to (or takes it out of) the selection, without drawing a box
+          if (!(e.ctrlKey || e.metaKey || e.shiftKey) || Date.now() - lastLassoAt < 400) return;
+          const el = e.target.closest && e.target.closest("[data-placement-id]");
+          const pid = el && el.getAttribute("data-placement-id");
+          const fx = pid && section.fixtures.find((f) => (f.placements || []).some((pl) => pl.id === pid));
+          if (!fx) return;
+          e.stopPropagation(); e.preventDefault(); lastProductPressAt = Date.now();
+          const on = groupSelectedPlacementIds.has(pid);
+          setGroupSelectedPlacementIds((prev) => { const n = new Set(prev); if (on) n.delete(pid); else n.add(pid); return n; });
+          setGroupSelectedItems((prev) => (on ? prev.filter((it) => it.placementId !== pid) : [...prev, { sectionId: section.id, fixtureInstId: fx.id, placementId: pid }]));
+        }}
         onClick={readOnly ? undefined : (e) => { if (Date.now() - lastProductPressAt < 600 || Date.now() - lastLassoAt < 400) return; if (groupSelectedFixtureIds.size || groupSelectedPlacementIds.size) { clearGroupSelection(); return; } onDeselectAll(); }}
         onContextMenu={readOnly ? undefined : (e) => e.preventDefault()}
         className="relative border-x border-slate-300 bg-gradient-to-b from-slate-100 to-slate-200"
@@ -10106,8 +10132,12 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
       )}
     </div>
   ) : null;
+  const [lassoMode, setLassoMode] = useState(false);
+  lassoModeOn = lassoMode && !presentMode;
+  useEffect(() => () => { lassoModeOn = false; }, []);
   const undoRedoButtons = (
     <div className="flex items-center gap-0.5 rounded-full border border-slate-300 px-1 py-0.5 bg-white">
+      <button className={btnIcon + (lassoMode ? " bg-blue-100 text-blue-700" : "")} data-testid="select-multiple-toggle" aria-pressed={lassoMode} onClick={() => setLassoMode((v) => !v)} title={lassoMode ? "Select multiple is ON: drag a box over products to select them. Click to turn off." : "Select multiple: turn on, then drag a box over products to change their facings together. (Ctrl, Cmd or Shift+drag does the same without turning it on.)"}><Grid3x3 size={14} /></button>
       <button className={btnIcon} disabled={historyRef.current.past.length === 0} onClick={undo} title={`Undo (Ctrl+Z)${historyRef.current.past.length ? ` · ${historyRef.current.past.length} step${historyRef.current.past.length === 1 ? "" : "s"} available` : ""}`}><Undo2 size={14} /></button>
       <button className={btnIcon} disabled={historyRef.current.future.length === 0} onClick={redo} title={`Redo (Ctrl+Shift+Z or Ctrl+Y)${historyRef.current.future.length ? ` · ${historyRef.current.future.length} available` : ""}`}><Redo2 size={14} /></button>
     </div>
