@@ -481,6 +481,7 @@ const HELP_SECTIONS = [
         "Drag any selected product onto a different fixture, and the whole group moves together, in the order they were selected.",
         "Drag any selected fixture bar up or down, and every selected fixture moves together by the same amount, each one clamped to its own valid range.",
       ] },
+      { type: "p", text: "While products are selected, a bar appears at the bottom of the screen: **Facings** − and + change the facings of every selected product by one, or type a number to set them all to that number (it shows \"mixed\" when they differ). **Remove** takes all of them off their shelves. Facings changes follow the same rules as editing one product, and shelves that become too full show the red overflow border." },
       { type: "p", text: "Click anywhere empty to clear the selection — selecting something new also clears any previous group automatically." },
       { type: "p", text: "**Known limitations:**" },
       { type: "ul", items: [

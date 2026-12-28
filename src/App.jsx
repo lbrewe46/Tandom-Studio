@@ -4474,6 +4474,7 @@ const HELP_SECTIONS = [
         "Drag any selected product onto a different fixture, and the whole group moves together, in the order they were selected.",
         "Drag any selected fixture bar up or down, and every selected fixture moves together by the same amount, each one clamped to its own valid range.",
       ] },
+      { type: "p", text: "While products are selected, a bar appears at the bottom of the screen: **Facings** − and + change the facings of every selected product by one, or type a number to set them all to that number (it shows \"mixed\" when they differ). **Remove** takes all of them off their shelves. Facings changes follow the same rules as editing one product, and shelves that become too full show the red overflow border." },
       { type: "p", text: "Click anywhere empty to clear the selection — selecting something new also clears any previous group automatically." },
       { type: "p", text: "**Known limitations:**" },
       { type: "ul", items: [
@@ -7973,7 +7974,7 @@ function SectionColumn({
   section, index, total, planogram, fixtures, products, scale, readOnly, joinedLayouts, capacityWarningsEnabled, hideImages, highlightField, zoomLevel, active, onActivate,
   onDragFixture, onDragFixtureGroup, onDropProductOnFixture, onMountFixture, onMovePlacement, onMoveGroup, onMoveGroupToFixture,
   selectedFixtureId, onSelectFixture, selectedPlacementId, onSelectPlacement, onDeselectAll,
-  performance, cutoffISO, storeId, schema, overlaySettings,
+  performance, cutoffISO, storeId, schema, overlaySettings, onGroupSelection, clearSignal,
 }) {
   const heightPx = planogram.dims.h * scale;
   // section-wide rubberband multi-select: Ctrl/Cmd+drag over empty space, a shelf, or the
@@ -7988,6 +7989,9 @@ function SectionColumn({
   const [groupSelectedPlacementIds, setGroupSelectedPlacementIds] = useState(() => new Set());
   const [groupSelectedItems, setGroupSelectedItems] = useState([]); // [{sectionId,fixtureInstId,placementId}], stable order
   const rubberRef = useRef(null);
+  // tell the editor which products are lasso-selected here (it shows the group bar), and clear when it asks
+  useEffect(() => { if (onGroupSelection) onGroupSelection(section.id, groupSelectedItems); }, [groupSelectedItems]);
+  useEffect(() => { if (clearSignal) { setGroupSelectedFixtureIds(new Set()); setGroupSelectedPlacementIds(new Set()); setGroupSelectedItems([]); } }, [clearSignal]);
 
   const clearGroupSelection = () => {
     if (!groupSelectedFixtureIds.size && !groupSelectedPlacementIds.size) return;
@@ -8254,6 +8258,27 @@ function SectionColumn({
           >{section.name} <span className="font-normal font-mono text-[10px] text-slate-400">· {section.width}in</span></button>
         )}
       </div>
+    </div>
+  );
+}
+
+// Appears while products are lasso-selected (Ctrl/Cmd+drag): change the facings of all of them at once, or remove them.
+function GroupBar({ placements, onFacings, onRemove, onClear }) {
+  const values = [...new Set(placements.map((p) => p.facings || 1))];
+  const common = values.length === 1 ? values[0] : "";
+  const [draft, setDraft] = useState(String(common));
+  useEffect(() => { setDraft(String(common)); }, [common, placements.length]);
+  const commit = () => { const n = parseInt(draft, 10); if (Number.isFinite(n) && n >= 1) onFacings("set", n); else setDraft(String(common)); };
+  return (
+    <div data-testid="group-bar" className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 bg-slate-800 text-white text-xs rounded-lg shadow-lg px-3 py-2 flex items-center gap-3 no-print">
+      <span className="font-semibold">{placements.length} product{placements.length === 1 ? "" : "s"} selected</span>
+      <span className="flex items-center gap-1">Facings
+        <button className="w-6 h-6 rounded bg-slate-600 hover:bg-slate-500 font-bold" aria-label="One fewer facing for all" data-testid="group-facings-minus" onClick={() => onFacings("add", -1)}>−</button>
+        <input type="number" min="1" max="99" className="w-14 py-0.5 px-1 rounded text-slate-900 text-center" value={draft} placeholder="mixed" data-testid="group-facings-input" onChange={(e) => setDraft(e.target.value)} onBlur={commit} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} />
+        <button className="w-6 h-6 rounded bg-slate-600 hover:bg-slate-500 font-bold" aria-label="One more facing for all" data-testid="group-facings-plus" onClick={() => onFacings("add", 1)}>+</button>
+      </span>
+      <button className="flex items-center gap-1 rounded bg-red-600 hover:bg-red-500 px-2 py-1 font-semibold" data-testid="group-remove" onClick={onRemove}><Trash2 size={12} /> Remove</button>
+      <button className="opacity-80 hover:opacity-100" aria-label="Clear selection" onClick={onClear}><X size={14} /></button>
     </div>
   );
 }
@@ -10496,6 +10521,23 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
     mutateSections((secs) => secs.map((s) => (s.id === sectionId ? { ...s, fixtures: s.fixtures.map((f) => (f.id === fxId ? { ...f, placements: f.placements.filter((p) => p.id !== placementId) } : f)) } : s)), entry && pl.productId ? [entry] : []);
     setSelectedPlacement(null);
   };
+  // products lasso-selected with Ctrl/Cmd+drag (per section); the group bar changes them all at once
+  const [groupSel, setGroupSel] = useState({});
+  const [clearGroupSignal, setClearGroupSignal] = useState(0);
+  const reportGroupSelection = useCallback((sectionId, items) => setGroupSel((g) => ((g[sectionId] || []).length === 0 && items.length === 0 ? g : { ...g, [sectionId]: items })), []);
+  const groupItems = Object.values(groupSel).flat();
+  const groupPlacements = groupItems.map((it) => findFixtureCtx(it.sectionId, it.fixtureInstId)?.fx.placements.find((p) => p.id === it.placementId)).filter(Boolean);
+  const groupFacings = (mode, value) => {
+    if (!groupItems.length) return;
+    const ids = new Set(groupItems.map((it) => it.placementId));
+    const next = (f) => Math.max(1, Math.min(99, Math.round(mode === "set" ? value : f + value)));
+    mutateSections((secs) => secs.map((s) => ({ ...s, fixtures: s.fixtures.map((fx) => ((fx.placements || []).some((pl) => ids.has(pl.id)) ? { ...fx, placements: fx.placements.map((pl) => (ids.has(pl.id) ? { ...pl, facings: next(pl.facings || 1) } : pl)) } : fx)) })));
+  };
+  const removeGroup = () => {
+    const ids = new Set(groupItems.map((it) => it.placementId));
+    mutateSections((secs) => secs.map((s) => ({ ...s, fixtures: s.fixtures.map((fx) => ((fx.placements || []).some((pl) => ids.has(pl.id)) ? { ...fx, placements: fx.placements.filter((pl) => !ids.has(pl.id)) } : fx)) })));
+    setSelectedPlacement(null); setGroupSel({}); setClearGroupSignal((n) => n + 1);
+  };
   const clearUnplaced = (entryId) => onUpdate({ ...planogram, unplaced: (planogram.unplaced || []).filter((u) => u.id !== entryId) });
 
   // move an existing placement from one fixture to another, preserving its orientation/rotation/facings
@@ -11086,6 +11128,8 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
                     onMovePlacement={movePlacement}
                     onMoveGroup={moveGroupOnPegboard}
                     onMoveGroupToFixture={moveGroupToFixture}
+                    onGroupSelection={reportGroupSelection}
+                    clearSignal={clearGroupSignal}
                     performance={performance}
                     cutoffISO={cutoffISO}
                     storeId={activeStoreId}
@@ -11139,6 +11183,9 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
           )}
           {supplyReportOpen && (
             <SupplyReportModal planogram={planogram} products={products} performance={performance} cutoffISO={cutoffISO} storeId={activeStoreId} dosTargets={dosTargets} weeks={analysisWeeks} onClose={() => setSupplyReportOpen(false)} />
+          )}
+          {groupPlacements.length > 0 && !presentMode && (
+            <GroupBar placements={groupPlacements} onFacings={groupFacings} onRemove={removeGroup} onClear={() => { setGroupSel({}); setClearGroupSignal((n) => n + 1); }} />
           )}
           {stackNotice && (
             <div role="alert" className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 max-w-md bg-red-600 text-white text-xs font-semibold rounded-lg shadow-lg px-4 py-2.5 flex items-start gap-2 no-print">
