@@ -4417,6 +4417,7 @@ const HELP_SECTIONS = [
     title: "Planogram Editor Basics",
     blocks: [
       { type: "p", text: "A planogram is organized into **sections**, each holding a vertical stack of **fixtures** — Shelf, Pegboard, Hook Rail, Basket, or Divider Bar — snapped to 1-inch notches. Drag a fixture from the library into a section to add it, and drag it up or down to reslot it to a new notch position." },
+      { type: "p", text: "**Starting a planogram.** On the New Planogram form, enter the **Number of Sections** and **Section Width** (48 in is a standard 4 ft section), plus the **Height**, **Depth** and **Base**. Tandom builds the sections for you, and the gondola is as wide as its sections: 2 sections of 48 in make a 96 in gondola. The form shows the width it will build. You can add more with **Add Section** (the dashed button after the last section, or in the Planogram Attributes tab), and rename, resize, reorder or delete any section afterwards." },
       { type: "p", text: "Products come from the Product Library and are placed by dragging them onto a fixture. On a shelf, products pack left to right; on a pegboard, drop a product onto an open peg position." },
       { type: "p", text: "Each product's **Overhang Allowance** controls how far it can extend past a shelf's edge before being flagged as overflow, and its **Squeeze Factor** controls how tightly it can be compressed against neighbors when space is tight — both are set per product in the Product Library." },
     ],
@@ -4503,6 +4504,53 @@ const HELP_SECTIONS = [
     blocks: [
       { type: "p", text: "A fixture is a reusable template: **Name**, **Type** (Shelf, Pegboard, Hook Rail, Basket, or Divider Bar), **Dimensions** (W × H × D in inches, snapped to 1\" notches), and any custom attributes from the Fixture Attribute Fields schema (configured in Settings)." },
       { type: "p", text: "Fixtures imported from an external system land flagged Pending Approval, the same as products, and need to be approved — individually or in bulk — before they're fully part of the library. The library offers Grid/List views and search by name or type." },
+    ],
+  },
+  {
+    id: "floorPlanning",
+    title: "Floor Planning",
+    blocks: [
+      { type: "p", text: "**Floor Planning** (the button between Assortment Planner and Space Planner) is a top-down view of a store. Category blocks sit on rows of gondolas, and each block holds the planograms for that category, so the feet on the floor and the planograms stay in step. Floor Planners are the only people who edit floor plans (Admins too); Category Managers, Space Planners and Operations view, comment and approve; store users see only the final plan." },
+      { type: "p", text: "**Words used here:** a **gondola** is the physical fixture, with an A and a B side. A **section** is one vertical unit of it (4 ft is standard; a cooler door is a section). A **category block** is a run of touching sections given to a category or department; it can continue onto the next gondola. The **blueprint** is the store design team's drawing; the **floor plan** is your blocks and planograms laid over it." },
+      { type: "p", text: "**Starting a plan.** Choose New floor plan, then import the design team's DXF file, use a saved blueprint, or draw by hand. DWG files can't be read; export DXF from CAD. The import recognises gondolas, coolers and end caps (including angled, two-sided gondolas) and lists them for you to confirm. Hover a row to see its fixture on the drawing, or click a fixture on the drawing to jump to its row. Checkouts and anything without a recognisable label stay unmatched and are placed by hand." },
+      { type: "p", text: "**Store size and entrance.** The **Store** menu has *Set store size* (for example 200 by 300 ft, which draws the outline), *Turn store 90° left* and *right*. A store can only be turned while it has no blocks or planograms. Place the entrance on any wall in the **Entrance and route** menu and choose which way it points (up, right, down or left)." },
+      { type: "p", text: "**Building.** Pick sections, then create a category block. Place planograms from the library on a block, or add a size marked *to be drafted*. Select several gondolas and use *Copy several gondolas together* to repeat a set of aisles; add end caps from the gondola editor (far end, near end or both). A planogram on a floor plan keeps its library width, so the planogram library stays the source of truth; the plan flags planograms that changed, are missing, or won't be Live in time." },
+      { type: "p", text: "**Lifecycle.** A floor plan moves through WIP, Approved, Pending and Live, then Historical, like a planogram. A store has one Live floor plan. Stores see a Pending plan once its window opens." },
+    ],
+  },
+  {
+    id: "adjacencyRules",
+    title: "Adjacency Rules",
+    blocks: [
+      { type: "p", text: "Adjacency rules say what should sit next to what. Open them with the **Adjacency rules** button on the Floor Planning list. A rule names two categories (or category groups), a strength (strongly prefer, prefer, neutral, prefer apart, keep apart), where it applies (same run, facing, same department, same cooler lineup, same door) and an optional reason." },
+      { type: "ul", items: [
+        "Rules can be set for the whole retailer, a banner, a store format or one store. The most specific level wins for a pair.",
+        "A starter grocery set is shown as *suggested* until you edit a rule or accept the set.",
+        "Tabs: **Rules**, **Matrix** (the rule in force for each pair), **Groups** and **History**. Rules can be downloaded and uploaded as CSV.",
+        "In the editor, **Check neighbours** scores a block against the rules for the plan's store and lists each neighbour as good, against, or no rule.",
+      ] },
+      { type: "note", text: "Rules are guidance. They score a layout and never stop you from placing something." },
+    ],
+  },
+  {
+    id: "floorPlanAnalysis",
+    title: "Floor Plan Analysis & Reports",
+    blocks: [
+      { type: "p", text: "For a floor plan linked to a store, **Analyze** and **Report** compare space with that store's sales. Both need performance data and are shown to Admins and Category Managers. Choose the number of weeks (4, 13, 26 or 52; 13 is the default). Results are compared with the same number of weeks just before." },
+      { type: "p", text: "**Analyze.** Pick sections (or a whole gondola, aisle, block or box on the drawing) to see sales, units, profit, margin, sales per foot, trend, the best and worst products, and products with no sales. Colour the floor by sales per foot, profit per foot, margin, index or trend. Sales are shared across every place a product sits on the plan, so nothing is counted twice." },
+      { type: "p", text: "**Report.** Two tables, each with a CSV download:" },
+      { type: "ul", items: [
+        "**Space against sales:** one row per category block name with feet, share of space, sales, share of sales, an **index**, a call, **feet to match**, sales per foot, margin and trend. Index is share of sales divided by share of space, times 100. At 115 or more a block is **under-spaced** (it earns more than its space); at 85 or less it is **over-spaced**. *Feet to match* shows where the same total space would put each block if space followed sales. It is a guide for a conversation, not a recommendation: it ignores fixtures, whole sections, cooler doors, adjacency and what a block is for.",
+        "**Against the same format:** each category's share of this store's sales compared with the average share across other stores of the same format (set in the Store Library) that sold in the same weeks. Shares are used, so store size does not matter. It needs at least 3 other stores with sales. Tick *Same banner only* to compare within one banner. A category well below its peers may be under-ranged or under-spaced; well above may be a local strength. It does not say why.",
+      ] },
+      { type: "p", text: "**When a planogram changes.** Sales are stored by store, product and week, not by planogram or floor plan version, so Tandom uses each planogram's **event date**. A planogram counts only from its event date (a week counts when it starts on or after that date). If a product has been in for fewer weeks than the period you chose, its sales are scaled to the full period so blocks stay comparable. A placement with part of the period shows *new · n wk* beside its name. A block with fewer than 4 counting weeks is shown as **Too new to judge**, with no under- or over-spaced call." },
+      { type: "ul", items: [
+        "Products kept from the old planogram keep their earlier sales history; weeks before the event date are not credited to the new planogram.",
+        "A planogram with no event date is treated as long established.",
+        "Feet always come from the current floor plan, even for weeks when a block was a different size.",
+        "The same-format comparison does not adjust the other stores for their own planogram changes.",
+      ] },
+      { type: "note", text: "A before-and-after comparison between two versions of a floor plan is planned, but not built yet." },
     ],
   },
   {
@@ -5709,10 +5757,13 @@ function NewPlanogramForm({ existingCategories, planogramSchema, onCreate, onCan
   const [name, setName] = useState("");
   const [category, setCategory] = useState("");
   const [eventDate, setEventDate] = useState("");
-  const [w, setW] = useState(96);
+  const [count, setCount] = useState(2);
+  const [secW, setSecW] = useState(48);
   const [h, setH] = useState(84);
   const [d, setD] = useState(20);
   const [base, setBase] = useState(4);
+  const nSec = Math.max(0, Math.min(40, Math.floor(Number(count)) || 0)), sw = Number(secW) > 0 ? Number(secW) : 48;
+  const w = nSec * sw; // the gondola is as wide as its sections
 
   return (
     <div className="bg-white rounded-lg border border-slate-200 p-5 space-y-4 max-w-lg">
@@ -5731,12 +5782,14 @@ function NewPlanogramForm({ existingCategories, planogramSchema, onCreate, onCan
         </Field>
       </div>
       <div className="grid grid-cols-2 gap-3">
-        <Field label="Gondola Width (in)"><input type="number" className={inputCls} value={w} onChange={(e) => setW(e.target.value)} /></Field>
+        <Field label="Number of Sections"><input type="number" min="0" max="40" className={inputCls} value={count} onChange={(e) => setCount(e.target.value)} /></Field>
+        <Field label="Section Width (in)"><input type="number" min="1" className={inputCls} value={secW} onChange={(e) => setSecW(e.target.value)} /></Field>
         <Field label="Gondola Height (in)"><input type="number" className={inputCls} value={h} onChange={(e) => setH(e.target.value)} /></Field>
         <Field label="Depth (in)"><input type="number" className={inputCls} value={d} onChange={(e) => setD(e.target.value)} /></Field>
         <Field label="Base Height (in)"><input type="number" className={inputCls} value={base} onChange={(e) => setBase(e.target.value)} /></Field>
       </div>
       <p className="text-xs text-slate-400">Base is the distance from the floor to where the first shelf notch begins (kick plate).</p>
+      <p className="text-xs text-slate-500" data-testid="new-pog-sections">{nSec === 0 ? "No sections will be built; add them in the editor." : `Gondola width ${w} in (${Math.round((w / 12) * 100) / 100} ft): ${nSec} section${nSec === 1 ? "" : "s"} of ${sw} in. Add, remove or resize sections in the editor afterwards; common widths are 48 in (4 ft) and 36 in (3 ft).`}</p>
       {planogramSchema && planogramSchema.length > 0 && (
         <div>
           <div className={labelCls}>Your attributes</div>
@@ -5754,10 +5807,10 @@ function NewPlanogramForm({ existingCategories, planogramSchema, onCreate, onCan
               name: name.trim(),
               category: category.trim(),
               eventDate: eventDate || "",
-              dims: { w: Number(w) || 48, h: Number(h) || 84, d: Number(d) || 20 },
+              dims: { w: w || 48, h: Number(h) || 84, d: Number(d) || 20 },
               base: Number(base) || 0,
               attributes,
-              sections: [],
+              sections: Array.from({ length: nSec }, (_, i) => ({ id: uid("sec"), name: `Sec ${i + 1}`, width: sw, fixtures: [] })),
               storeIds: [],
               status: "wip", // every planogram starts here — see Planogram Lifecycle
               masterId: null, // this planogram IS the master of its version family
@@ -10860,7 +10913,7 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
             )
           )}
           {planogram.sections.length === 0 ? (
-            <div className="text-sm text-slate-400 italic p-8 text-center">Add a section (e.g. a 48in / 4ft segment) to begin merchandising.</div>
+            <div className="text-sm text-slate-400 p-8 text-center space-y-3"><p className="italic">Add a section (e.g. a 48in / 4ft segment) to begin merchandising.</p>{!presentMode && <button className={btnPrimary} onClick={addSection}><Plus size={14} /> Add Section</button>}</div>
           ) : (
             <div className="flex flex-col justify-center" style={{ minHeight: Math.max(0, fitBox.h - 60 - (topBarCollapsed || presentMode ? 0 : 44)), width: "max-content", minWidth: "100%" }}>
             <div className="flex gap-0 items-start mx-auto" style={{ width: "fit-content" }}>
@@ -10912,6 +10965,7 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
                   )}
                 </div>
               ))}
+              {!presentMode && <button className="ml-3 self-center shrink-0 flex flex-col items-center gap-1 rounded-lg border-2 border-dashed border-slate-300 px-3 py-6 text-xs font-medium text-slate-500 hover:border-amber-400 hover:text-slate-700 no-print" onClick={addSection} title="Add a 48 in section at the end"><Plus size={16} /> Add section</button>}
             </div>
             </div>
           )}

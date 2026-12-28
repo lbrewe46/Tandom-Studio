@@ -1167,3 +1167,29 @@ test("this store against stores of the same format: share of sales by category, 
 });
 
 console.log(`\n${passed} passed`);
+
+console.log("planogram change dates");
+test("only weeks since a planogram went in count, and a block that is too new is flagged instead of judged", () => {
+  const { spaceReport, settledWeeks } = fp;
+  const p = an(); const all = fp.gondolaRuns(p).flatMap((g) => g.sections.map((_, i) => ({ gondolaId: g.id, idx: i })));
+  const w = periodWindows(perf, "s1");
+  assert.equal(settledWeeks(w, null), 13); assert.equal(settledWeeks(w, "2026-01-01"), 13); assert.equal(settledWeeks(w, "2026-11-28"), 3); assert.equal(settledWeeks(w, "2027-01-01"), 0);
+  const withDate = (d) => pgs.map((g) => (g.id === "pgC" ? { ...g, eventDate: d } : g));
+  const go = (d, o = {}) => analyzeSelection(p, { planograms: withDate(d), perf, productNames: names, refs: all, ...o });
+  const base = go(null), recent = go("2026-11-28"), older = go("2026-11-06");
+  const cer = (a) => a.placements.find((x) => x.name === "Cereal 8ft");
+  assert.equal(cer(base).weeksOnShelf, 13); assert.equal(cer(base).tooNew, false);
+  assert.equal(cer(recent).weeksOnShelf, 3); assert.equal(cer(recent).tooNew, true); assert.equal(cer(recent).partial, true);
+  assert.equal(cer(older).weeksOnShelf, 6); assert.equal(cer(older).tooNew, false); assert.equal(cer(older).partial, true);
+  // a steady seller keeps the same 13-week figure: the weeks it was on the shelf are scaled to the window
+  assert.ok(Math.abs(cer(recent).sales - cer(base).sales) < 1e-6);
+  // a product that sold more before the change is not credited with those weeks
+  const hot = { ...perf, oats: perf.oats.map((r) => (r.storeId === "s1" && r.weekEnding < "2026-12-05" ? { ...r, units: r.units * 3 } : r)) };
+  const a1 = analyzeSelection(p, { planograms: withDate("2026-11-28"), perf: hot, productNames: names, refs: all }), a0 = analyzeSelection(p, { planograms: withDate(null), perf: hot, productNames: names, refs: all });
+  assert.ok(a0.placements.find((x) => x.name === "Cereal 8ft").sales > a1.placements.find((x) => x.name === "Cereal 8ft").sales);
+  assert.equal(go("2026-11-28", { settle: false }).placements.find((x) => x.name === "Cereal 8ft").tooNew, false);
+  // the report does not call a too-new block under- or over-spaced
+  const rep = spaceReport(p, recent); const row = rep.rows.find((r) => r.name === "Cereal");
+  assert.equal(row.call, "too_new"); assert.equal(row.balanceFt, null); assert.ok(!rep.underspaced.includes(row) && !rep.overspaced.includes(row));
+  assert.notEqual(spaceReport(p, older).rows.find((r) => r.name === "Cereal").call, "too_new");
+});

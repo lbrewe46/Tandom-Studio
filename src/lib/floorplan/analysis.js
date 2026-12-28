@@ -33,15 +33,26 @@ export function periodWindows(perf, storeId, { weeks = 13, endISO } = {}) {
   const pEnd = addDays(cur.start, -1);
   return { weeks, cur, prior: { start: addDays(pEnd, -span), end: pEnd } };
 }
+// A planogram counts from its event date: the first week that starts on or after it (a week is named for the day it ends). Returns how many of the
+// current window's weeks fall on or after that, so a block whose planogram went in last month is not judged on weeks it was not on the shelf.
+export function settledWeeks(win, eventDate) {
+  if (!eventDate || !win) return win ? win.weeks : 0;
+  const from = addDays(eventDate, 6);
+  if (from <= win.cur.start) return win.weeks;
+  if (from > win.cur.end) return 0;
+  return Math.min(win.weeks, Math.floor((Date.parse(win.cur.end + "T00:00:00Z") - Date.parse(from + "T00:00:00Z")) / (7 * DAY)) + 1);
+}
+export const MIN_SETTLED_WEEKS = 4;
 const blank = () => ({ units: 0, sales: 0, cost: 0 });
 // One pass over the performance data for one store: per product and for the whole store, current and prior window.
-export function perfIndex(perf, storeId, win) {
+export function perfIndex(perf, storeId, win, fromByProduct = null) {
   const byProduct = new Map(); const store = { cur: blank(), prior: blank() };
   for (const [pid, recs] of Object.entries(perf || {})) {
     for (const r of recs || []) {
       if (r.storeId !== storeId) continue;
       const w = r.weekEnding >= win.cur.start && r.weekEnding <= win.cur.end ? "cur" : r.weekEnding >= win.prior.start && r.weekEnding <= win.prior.end ? "prior" : null;
       if (!w) continue;
+      if (w === "cur" && fromByProduct && fromByProduct.has(pid) && r.weekEnding < addDays(fromByProduct.get(pid), 6)) continue; // before its planogram went in
       const u = Number(r.units) || 0, s = u * (Number(r.price) || 0), c = u * (Number(r.unitCost) || 0);
       let e = byProduct.get(pid); if (!e) { e = { cur: blank(), prior: blank() }; byProduct.set(pid, e); }
       e[w].units += u; e[w].sales += s; e[w].cost += c;
@@ -67,7 +78,7 @@ export function attribute(plan, planograms) {
     const laid = layoutPlacements(plan, block);
     for (const pl of laid.placed) {
       const pg = pl.planogramId ? pgById.get(pl.planogramId) : null;
-      const info = { placementId: pl.placementId, blockId: block.id, blockName: block.name, name: pl.name, planogramId: pl.planogramId, category: pg?.category || "", widthIn: pl.widthIn, estimate: false, known: !!pg };
+      const info = { placementId: pl.placementId, blockId: block.id, blockName: block.name, name: pl.name, planogramId: pl.planogramId, category: pg?.category || "", widthIn: pl.widthIn, estimate: false, known: !!pg, eventDate: pg?.eventDate || null };
       placementInfo.set(pl.placementId, info);
       if (!pg) { missing.push({ placementId: pl.placementId, name: pl.name, reason: pl.planogramId ? "planogram_missing" : "not_in_library" }); continue; }
       const widths = (pg.sections || []).map((s) => Number(s.width) || 0);
@@ -87,9 +98,12 @@ export function attribute(plan, planograms) {
       });
     }
   }
-  const productWeight = new Map();
-  for (const c of cells) productWeight.set(c.pid, (productWeight.get(c.pid) || 0) + c.weight);
-  return { cells, placementInfo, productWeight, missing };
+  const productWeight = new Map(), productFrom = new Map();
+  for (const c of cells) {
+    productWeight.set(c.pid, (productWeight.get(c.pid) || 0) + c.weight);
+    const d = placementInfo.get(c.placementId)?.eventDate; if (d && (!productFrom.has(c.pid) || d > productFrom.get(c.pid))) productFrom.set(c.pid, d);
+  }
+  return { cells, placementInfo, productWeight, productFrom, missing };
 }
 
 // ---------- the analysis ----------
@@ -101,11 +115,18 @@ const metrics = (cur, prior, feet) => {
 export const sectionLabel = (plan, key) => { const i = key.lastIndexOf(":"); const g = gondolaById(plan, key.slice(0, i)); return g ? { label: g.label || "Gondola", side: g.side || null, idx: Number(key.slice(i + 1)), widthIn: g.sections[Number(key.slice(i + 1))]?.widthIn || 0 } : null; };
 
 // refs: [{gondolaId (a run id), idx}]. Returns null when the plan has no store.
-export function analyzeSelection(plan, { planograms, perf, productNames = new Map(), refs, weeks = 13, endISO } = {}) {
+export function analyzeSelection(plan, { planograms, perf, productNames = new Map(), refs, weeks = 13, endISO, settle = true, minSettled = MIN_SETTLED_WEEKS } = {}) {
   const storeId = plan.storeId; if (!storeId) return { ok: false, error: "no_store" };
   const win = periodWindows(perf, storeId, { weeks, endISO }); if (!win) return { ok: false, error: "no_performance" };
-  const idx = perfIndex(perf, storeId, win);
   const at = attribute(plan, planograms);
+  // Only weeks since each product's planogram went in count. A product that has been in for fewer weeks than the window is scaled to the window's length,
+  // so blocks stay comparable; a placement with too few weeks is flagged too new instead of being judged.
+  const idx = perfIndex(perf, storeId, win, settle ? at.productFrom : null);
+  if (settle) for (const [pid, e] of idx.byProduct) {
+    const from = at.productFrom.get(pid); if (!from) continue;
+    const n = settledWeeks(win, from); if (n <= 0 || n >= win.weeks) continue;
+    const k = win.weeks / n; e.cur.units *= k; e.cur.sales *= k; e.cur.cost *= k;
+  }
   const sel = new Set(refs.map((r) => secKey(r.gondolaId, r.idx)));
   const allKeys = []; for (const g of gondolaRuns(plan)) g.sections.forEach((s, i) => allKeys.push({ key: secKey(g.id, i), widthIn: s.widthIn }));
   const planFeet = sum(allKeys.map((k) => k.widthIn)) / 12;
@@ -148,7 +169,8 @@ export function analyzeSelection(plan, { planograms, perf, productNames = new Ma
   const placements = [...feetIn.entries()].map(([id, ft]) => {
     const info = at.placementInfo.get(id); const p = byPlacement.get(id) || { cur: blank(), prior: blank() };
     const m = metrics(p.cur, p.prior, ft);
-    return { placementId: id, blockName: info.blockName, name: info.name, category: info.category, estimate: info.estimate, known: info.known, ...m, index: planPerFt > 0 ? m.salesPerFt / planPerFt : null };
+    const wos = settle ? settledWeeks(win, info.eventDate) : win.weeks;
+    return { placementId: id, blockName: info.blockName, name: info.name, category: info.category, estimate: info.estimate, known: info.known, eventDate: info.eventDate, weeksOnShelf: wos, partial: wos < win.weeks, tooNew: wos < Math.min(minSettled, win.weeks), ...m, index: planPerFt > 0 ? m.salesPerFt / planPerFt : null };
   }).sort((a, b) => b.sales - a.sales);
   const sections = selSecs.map((k) => { const s = bySection.get(k.key); const info = sectionLabel(plan, k.key); const m = metrics(s.cur, s.prior, k.widthIn / 12); return { key: k.key, ...info, ...m, index: planPerFt > 0 ? m.salesPerFt / planPerFt : null }; });
   const products = [...byProduct.entries()].map(([pid, v]) => ({ productId: pid, name: productNames.get(pid) || pid, units: v.cur.units, sales: v.cur.sales, profit: v.cur.sales - v.cur.cost, priorSales: v.prior.sales }));
@@ -262,12 +284,12 @@ export function spaceReport(plan, a, { limits = REPORT_LIMITS } = {}) {
   const by = new Map();
   for (const b of plan.blocks || []) {
     const key = (b.name || "(unnamed)").trim();
-    const r = by.get(key) || { name: key, level: b.level || "category", blocks: 0, feet: 0, sales: 0, units: 0, profit: 0, priorSales: 0, planograms: 0, estimate: false };
+    const r = by.get(key) || { name: key, level: b.level || "category", blocks: 0, feet: 0, sales: 0, units: 0, profit: 0, priorSales: 0, planograms: 0, estimate: false, tooNew: false, partial: false };
     r.blocks++; r.feet += blockLengthIn(plan, b) / 12; by.set(key, r);
   }
   for (const p of a.placements) {
     const r = by.get((p.blockName || "(unnamed)").trim()); if (!r) continue;
-    r.sales += p.sales; r.units += p.units; r.profit += p.profit; r.priorSales += p.priorSales || 0; r.planograms++; r.estimate = r.estimate || !!p.estimate;
+    r.sales += p.sales; r.units += p.units; r.profit += p.profit; r.priorSales += p.priorSales || 0; r.planograms++; r.estimate = r.estimate || !!p.estimate; r.tooNew = r.tooNew || !!p.tooNew; r.partial = r.partial || !!p.partial; r.newestDate = p.eventDate && (!r.newestDate || p.eventDate > r.newestDate) ? p.eventDate : r.newestDate; r.weeksOnShelf = r.weeksOnShelf == null ? p.weeksOnShelf : Math.min(r.weeksOnShelf, p.weeksOnShelf);
   }
   const rows = [...by.values()];
   const totalFeet = sum(rows.map((r) => r.feet)), totalSales = sum(rows.map((r) => r.sales)), totalProfit = sum(rows.map((r) => r.profit));
@@ -278,9 +300,9 @@ export function spaceReport(plan, a, { limits = REPORT_LIMITS } = {}) {
     r.salesPerFt = r.feet > 0 ? r.sales / r.feet : 0; r.profitPerFt = r.feet > 0 ? r.profit / r.feet : 0;
     r.marginPct = r.sales > 0 ? (r.profit / r.sales) * 100 : 0;
     r.trendPct = r.priorSales > 0 ? ((r.sales - r.priorSales) / r.priorSales) * 100 : null;
-    r.call = r.index == null ? "no_data" : r.index >= limits.under ? "under" : r.index <= limits.over ? "over" : "ok";
+    r.call = r.index == null ? "no_data" : r.tooNew ? "too_new" : r.index >= limits.under ? "under" : r.index <= limits.over ? "over" : "ok";
     // the feet this block would hold if space followed sales (a guide, not a plan: the total stays the same)
-    r.balanceFt = r.index == null ? null : Math.round((r.shareSales * totalFeet - r.feet) * 10) / 10;
+    r.balanceFt = r.index == null || r.tooNew ? null : Math.round((r.shareSales * totalFeet - r.feet) * 10) / 10;
   }
   rows.sort((x, y) => y.sales - x.sales);
   return { ok: true, window: a.window, rows, totalFeet, totalSales, totalProfit, underspaced: rows.filter((r) => r.call === "under").sort((x, y) => y.balanceFt - x.balanceFt), overspaced: rows.filter((r) => r.call === "over").sort((x, y) => x.balanceFt - y.balanceFt), limits };
@@ -289,7 +311,7 @@ export function spaceReportToCsv(rep) {
   if (!rep?.ok) return "";
   const r2 = (x) => (x == null || !Number.isFinite(x) ? "" : Math.round(x * 100) / 100);
   const head = ["Category block", "Level", "Feet", "% of space", "Sales", "% of sales", "Index", "Call", "Feet to match sales", "Sales per foot", "Profit", "Margin %", "Trend %", "Planograms", "Estimate"];
-  const CALL = { under: "Under-spaced", over: "Over-spaced", ok: "In balance", no_data: "No planogram" };
+  const CALL = { under: "Under-spaced", over: "Over-spaced", ok: "In balance", no_data: "No planogram", too_new: "Too new to judge" };
   const rows = rep.rows.map((r) => [r.name, r.level, r2(r.feet), r2(r.shareSpace * 100), r2(r.sales), r2(r.shareSales * 100), r2(r.index), CALL[r.call], r2(r.balanceFt), r2(r.salesPerFt), r2(r.profit), r2(r.marginPct), r2(r.trendPct), r.planograms, r.estimate ? "yes" : ""]);
   return [`Weeks ending ${rep.window.cur.start} to ${rep.window.cur.end} (compared with ${rep.window.prior.start} to ${rep.window.prior.end})`, head, ...rows].map((r) => (Array.isArray(r) ? r.map(csvCell).join(",") : csvCell(r))).join("\n");
 }
