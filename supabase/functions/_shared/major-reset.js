@@ -11,7 +11,7 @@
 //      rules the editor uses); one that will not fit anywhere at its target tries fewer facings.
 //   5. Output: one `setLayout` change per shelf that changed (plus `addSection` for each new section), so the existing apply path
 //      builds the new Work-in-Progress version. Items that cannot be placed anywhere are reported as skipped and would drop out
-//      of the layout, so they are named loudly.
+//      of the layout; they are flagged toUnplaced, so approving the draft lists them on the new version's Unplaced list.
 //
 // Assumptions, stated rather than hidden: eye level is 60in from the base; fixtures that are pegboards or mounted on another
 // fixture keep their contents; removing sections is only ever a note, never done.
@@ -103,7 +103,7 @@ export function computeMajorReset(planogram, { products = [], fixtures = [], per
     const drop = items.filter((i) => !i.protectedItem).sort((a, b) => a.sales - b.sales || a.pid.localeCompare(b.pid))[0];
     if (!drop) break;
     items.splice(items.indexOf(drop), 1);
-    skipped.push({ productId: drop.pid, productName: drop.product.name, reason: "No room in the new layout even at one facing. It would drop off the planogram if this draft is approved; add a section or protect another item to keep it." });
+    skipped.push({ productId: drop.pid, productName: drop.product.name, reason: "No room in the new layout even at one facing. It goes on the new version's Unplaced list if this draft is approved; add a section or protect another item to keep it on a shelf.", toUnplaced: true, source: "removed", unplacedReason: "Did not fit the new layout (no room even at one facing)" });
   }
 
   // ---- blocks and order ------------------------------------------------------------------------------------------------
@@ -147,7 +147,7 @@ export function computeMajorReset(planogram, { products = [], fixtures = [], per
     }
     unplaced.push(item);
   });
-  unplaced.forEach((i) => skipped.push({ productId: i.pid, productName: i.product.name, reason: "Does not fit on any shelf of the new layout (width or stack height). It would drop off the planogram if this draft is approved." }));
+  unplaced.forEach((i) => skipped.push({ productId: i.pid, productName: i.product.name, reason: "Does not fit on any shelf of the new layout (width or stack height). It goes on the new version's Unplaced list if this draft is approved.", toUnplaced: true, source: "removed", unplacedReason: "Did not fit any shelf of the new layout (width or stack height)" }));
 
   // ---- changes -------------------------------------------------------------------------------------------------------------
   const changes = [];

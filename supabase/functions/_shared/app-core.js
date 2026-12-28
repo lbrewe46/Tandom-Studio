@@ -106,6 +106,7 @@ function makePlanogramVersion(source, existingList, id) {
     masterId,
     versionNumber: nextVersion,
     sections: cloneSectionsWithNewIds(source.sections),
+    unplaced: [], // only what is on the shelves carries forward; the old version keeps its own unplaced list
     status: "wip",
     eventDate: "",
     publishedAt: undefined,
@@ -459,7 +460,8 @@ const HELP_SECTIONS = [
     id: "editorBasics",
     title: "Planogram Editor Basics",
     blocks: [
-      { type: "p", text: "A planogram is organized into **sections**, each holding a vertical stack of **fixtures** — Shelf, Pegboard, Hook Rail, Basket, or Divider Bar — snapped to 1-inch notches. Drag a fixture from the library into a section to add it, and drag it up or down to reslot it to a new notch position." },
+      { type: "p", text: "A planogram is organized into **sections**, each holding a vertical stack of **fixtures** — Shelf, Pegboard, Hook Rail, Basket, or Divider Bar — snapped to 1-inch notches. Drag a fixture from the library into a section to add it, and drag it up or down to reslot it to a new notch position. A fixture that is deeper than the planogram can't be added: the Add Fixture box says the shelf selected will not fit in the planogram dimensions and disables Add until you pick a shallower fixture or increase the planogram's depth. To delete a selected fixture or product, use the **trash can** at the top of the right-hand panel (the Remove button at the bottom does the same)." },
+      { type: "p", text: "**Unplaced products.** A product that was on the planogram but didn't make the final cut can be kept in the planogram's **Unplaced** list instead of vanishing. Select the product on the shelf and choose **Move to unplaced** (the Remove button deletes it for good). Open the **Unplaced** tab in the Product Library panel to see the list with the date and reason, drag an item onto a shelf to place it (it leaves the list), or click the X to drop it from the list. Unplaced products use no space and count in no sales, space or performance figures. When you create a new version, only the products on the shelves carry forward; the new version starts with an empty Unplaced list, and the old version keeps its own. When an AI draft (a major reset, or an assortment draft) is approved, the items it could not fit, and any it removed to make room, go on the new version's Unplaced list automatically with the reason. Drafts only write to the list; they never read an older version's list. A **# Unplaced** column is available in the Planograms list (turn it on in the column picker)." },
       { type: "p", text: "**Starting a planogram.** On the New Planogram form, enter the **Number of Sections** and **Section Width** (48 in is a standard 4 ft section), plus the **Height**, **Depth** and **Base**. Tandom builds the sections for you, and the gondola is as wide as its sections: 2 sections of 48 in make a 96 in gondola. The form shows the width it will build. You can add more with **Add Section** (the dashed button after the last section, or in the Planogram Attributes tab), and rename, resize, reorder or delete any section afterwards." },
       { type: "p", text: "Products come from the Product Library and are placed by dragging them onto a fixture. On a shelf, products pack left to right; on a pegboard, drop a product onto an open peg position." },
       { type: "p", text: "Each product's **Overhang Allowance** controls how far it can extend past a shelf's edge before being flagged as overflow, and its **Squeeze Factor** controls how tightly it can be compressed against neighbors when space is tight — both are set per product in the Product Library." },
@@ -506,6 +508,8 @@ const HELP_SECTIONS = [
     id: "productLibrary",
     title: "Product Library Basics",
     blocks: [
+      { type: "p", text: "**Filtering by category.** When your Product Attribute Fields include **Category** (and optionally **Subcategory**), the Product Library has a Category drop-down beside the search box, with the number of products in each, and a Subcategory drop-down that narrows to the chosen category. Products with no category are listed under *No category*. Filters work together with the search box, **Select All** applies to what the filters show, and **Clear filters** resets them. The Product Library panel beside the planogram editor has the same Category drop-down." },
+      { type: "p", text: "**Searching products.** Search looks at the name, SKU and the value of every attribute (UPC, brand, category, size, vendor, color and any field you add). Type several words and a product must match all of them, in any order, so \"tide 64\" finds a Tide item whose size is 64. The same search is used in the Product Library, the editor's product panel, the picker for products to cap with, and the list of products not on any planogram." },
       { type: "p", text: "Products created or imported from an external system (like a PSA import) land flagged **Pending Approval**; a filter chip shows the count, and bulk \"Approve All\" / \"Delete All\" actions clear the queue." },
       { type: "p", text: "The library supports a **column picker** (toggle columns on/off, drag to reorder, drag to resize), Grid and List view toggles, full-text search across name/SKU/every attribute, and sortable columns." },
       { type: "p", text: "Bulk import/export runs through an Excel workbook: **Download Template** generates a spreadsheet with columns matching your current attribute schema, and **Upload Products** reads a filled-in workbook back in, matching existing products by SKU or UPC (whichever is set as your Primary Key) and creating anything new." },
@@ -545,7 +549,7 @@ const HELP_SECTIONS = [
     id: "fixtureLibrary",
     title: "Fixture Library",
     blocks: [
-      { type: "p", text: "A fixture is a reusable template: **Name**, **Type** (Shelf, Pegboard, Hook Rail, Basket, or Divider Bar), **Dimensions** (W × H × D in inches, snapped to 1\" notches), and any custom attributes from the Fixture Attribute Fields schema (configured in Settings)." },
+      { type: "p", text: "A fixture is a reusable template: **Name**, **Type** (Shelf, Pegboard, Hook Rail, Basket, or Divider Bar), **Dimensions** (H × W × D in inches, snapped to 1\" notches), and any custom attributes from the Fixture Attribute Fields schema (configured in Settings)." },
       { type: "p", text: "Fixtures imported from an external system land flagged Pending Approval, the same as products, and need to be approved — individually or in bulk — before they're fully part of the library. The library offers Grid/List views and search by name or type." },
     ],
   },
@@ -826,6 +830,31 @@ function getAutoStackHigh(product, placement, products, clearanceIn) {
 // Re-fits every placement marked autoStack to the headroom its shelf has right now, so stacks grow and
 // shrink on their own when a shelf above moves or a product is moved/added. Returns the same
 // planogram object when nothing changed. Pegboards are skipped (products hang, they don't stack).
+// Every product that is on a shelf of these sections (a cap on top of a stack counts too).
+function placedProductIds(sections) {
+  const ids = new Set();
+  for (const sec of sections || []) for (const fx of sec.fixtures || []) for (const pl of fx.placements || []) { if (pl.productId) ids.add(pl.productId); if (pl.cap?.productId) ids.add(pl.cap.productId); }
+  return ids;
+}
+
+// What a reset agent's draft puts on the new version's Unplaced list: items it flagged as not fitting (skipped entries with
+// toUnplaced) and items it took off a shelf to make room (delete changes with toUnplaced). Nothing already on a shelf of the
+// result is listed, and a product is listed once. Never reads a previous version's list.
+function unplacedFromDraft(changes, skipped, sections, { actor = "Reset agent", proposalId = null, now = new Date().toISOString() } = {}) {
+  const onShelf = placedProductIds(sections);
+  const seen = new Set();
+  const out = [];
+  const take = (x, fallbackReason, fallbackSource) => {
+    if (!x || !x.toUnplaced || !x.productId || onShelf.has(x.productId) || seen.has(x.productId)) return;
+    seen.add(x.productId);
+    out.push({ id: uid("unp"), productId: x.productId, source: x.source || fallbackSource, ...(proposalId && (x.source || fallbackSource) === "assortment" ? { sourceRef: proposalId } : {}), reason: x.unplacedReason || fallbackReason, addedAt: now, addedBy: actor });
+  };
+  (changes || []).filter((c) => c.type === "delete").forEach((c) => take(c, "Removed to make room", "removed"));
+  (skipped || []).forEach((s) => take(s, "Did not fit", "removed"));
+  return out;
+}
+
+
 function refitAutoStacks(planogram, fixtureDefs, products) {
   let changed = false;
   const sections = (planogram.sections || []).map((sec) => {
@@ -964,4 +993,4 @@ function applyResetDraftChanges(sections, changes) {
 }
 
 
-export { ORIENTATIONS, PENDING_LEAD_DAYS, todayISO, addDaysISO, effectivePlanogramStatus, getFamilyMasterId, getFamilyMembers, getPredecessorPlanogram, cloneSectionsWithNewIds, makePlanogramVersion, uid, getAttrByLabel, getLatestWeekEnding, getCutoffISO, aggregateProductPerformanceRange, IMPACT_METRICS, rollupImpactRows, IMPACT_DIMENSIONS, rollupResetImpact, getPlacementSpaceIn, DOS_EXCESS_FACTOR, getDosTargetDays, getDaysOfSupply, getCasePackFill, DEFAULT_RESET_THRESHOLDS, getResetThreshold, HELP_SECTIONS, getEffectiveDims, getOrientedFaceDims, getStackConfig, getStackDims, getShelfClearanceIn, getStackHeightProblem, getStackDepthProblem, AUTO_STACK_MAX, getAutoStackHigh, refitAutoStacks, layoutFixtureBoxes, applyResetDraftChanges };
+export { ORIENTATIONS, PENDING_LEAD_DAYS, todayISO, addDaysISO, effectivePlanogramStatus, getFamilyMasterId, getFamilyMembers, getPredecessorPlanogram, cloneSectionsWithNewIds, makePlanogramVersion, uid, getAttrByLabel, getLatestWeekEnding, getCutoffISO, aggregateProductPerformanceRange, IMPACT_METRICS, rollupImpactRows, IMPACT_DIMENSIONS, rollupResetImpact, getPlacementSpaceIn, DOS_EXCESS_FACTOR, getDosTargetDays, getDaysOfSupply, getCasePackFill, DEFAULT_RESET_THRESHOLDS, getResetThreshold, HELP_SECTIONS, getEffectiveDims, getOrientedFaceDims, getStackConfig, getStackDims, getShelfClearanceIn, getStackHeightProblem, getStackDepthProblem, AUTO_STACK_MAX, getAutoStackHigh, placedProductIds, unplacedFromDraft, refitAutoStacks, layoutFixtureBoxes, applyResetDraftChanges };

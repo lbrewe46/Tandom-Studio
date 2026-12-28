@@ -598,7 +598,7 @@ export function recommend(ctx, newItemIds, options = {}) {
       if (!best) {
         cand.status = "no_room";
         cand.reason = !sawShelf ? "This planogram has no shelves to add to." : `No shelf has room, and removing up to ${a.maxRemovalsPerAdd} of the slowest items still would not make enough space (or the only items that could go are protected or the last in their segment).`;
-        ensure(orig.id).skipped.push({ productId: product.id, productName: product.name, reason: cand.reason });
+        ensure(orig.id).skipped.push({ productId: product.id, productName: product.name, reason: cand.reason, toUnplaced: true, source: "assortment", unplacedReason: "Recommended in the assortment but did not fit" });
         return;
       }
 
@@ -629,7 +629,7 @@ export function recommend(ctx, newItemIds, options = {}) {
       const best = c._best;
       const changes = [
         ...best.removes.map((t) => ({
-          type: "delete", productId: t.p.id, productName: t.p.name, sectionId: best.section.id, fixtureInstId: best.fixtureInst.id, placementId: t.pl.id,
+          type: "delete", productId: t.p.id, productName: t.p.name, sectionId: best.section.id, fixtureInstId: best.fixtureInst.id, placementId: t.pl.id, toUnplaced: true, source: "removed", unplacedReason: `Removed to make room for ${noun} ${product.name}`,
           reason: `Removed to make room for ${noun} ${product.name}: one of the slowest on this shelf (${round(t.velocity, 2)} units/store/week${t.r ? `, ${round(t.r.salesPerStoreWeek)} sales/store/week` : ""}).`,
         })),
         {

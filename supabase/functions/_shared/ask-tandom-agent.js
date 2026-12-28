@@ -204,7 +204,7 @@ export function createToolRunner(ctx) {
           const where = scoped.filter((pg) => (pg.sections || []).some((s) => (s.fixtures || []).some((fx) => (fx.placements || []).some((pl) => pl.productId === p.id || pl.cap?.productId === p.id)))).map((pg) => pg.name);
           const cat = pg0(scoped, where);
           return {
-            name: p.name, sku: p.sku || null, size: p.dims ? `${p.dims.w} x ${p.dims.h} x ${p.dims.d} in` : null,
+            name: p.name, sku: p.sku || null, size: p.dims ? `${p.dims.h} x ${p.dims.w} x ${p.dims.d} in` : null,
             casePack: p.casePack || null, daysOfSupplyTarget: getDosTargetDays(cat, dosTargets, p) ?? null,
             onPlanograms: where.slice(0, 10),
           };

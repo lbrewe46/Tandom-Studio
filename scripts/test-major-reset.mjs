@@ -2,7 +2,7 @@
 // Major reset engine on a hand-built planogram whose right answer is known. Run: node scripts/test-major-reset.mjs
 import assert from "node:assert/strict";
 import { computeMajorReset } from "../supabase/functions/_shared/major-reset.js";
-import { applyResetDraftChanges, addDaysISO } from "../supabase/functions/_shared/app-core.js";
+import { applyResetDraftChanges, unplacedFromDraft, addDaysISO } from "../supabase/functions/_shared/app-core.js";
 let passed = 0;
 const test = (n, f) => { try { f(); passed++; console.log("  ok  " + n); } catch (e) { console.error("FAIL " + n + "\n" + e.stack); process.exitCode = 1; } };
 console.log("major reset");
@@ -68,11 +68,21 @@ test("when the needs outgrow the shelves, sections are added and everything stil
   const total = applyResetDraftChanges(big.sections, noResize.changes).flatMap((s) => s.fixtures.flatMap((f) => f.placements)).reduce((s, p) => s + p.facings * 4, 0);
   assert.ok(total <= 144, "fits the shelves it has");
 });
+test("approving a draft lists what did not fit, and what was removed to make room, once each, never what is on a shelf", () => {
+  const sections = [{ fixtures: [{ placements: [{ productId: "keep" }] }] }];
+  const changes = [{ type: "delete", productId: "gone", toUnplaced: true, source: "removed", unplacedReason: "Removed to make room for new item X" }, { type: "delete", productId: "dead" }];
+  const skipped = [{ productId: "TALL", toUnplaced: true, source: "removed", unplacedReason: "Did not fit any shelf" }, { productId: "rec", toUnplaced: true, source: "assortment", unplacedReason: "Recommended but did not fit" }, { productId: "keep", toUnplaced: true }, { productId: "thin" }, { productId: "gone", toUnplaced: true }];
+  const u = unplacedFromDraft(changes, skipped, sections, { actor: "Reset agent", proposalId: "prop1", now: "2026-12-28T00:00:00Z" });
+  assert.deepEqual(u.map((x) => x.productId), ["gone", "TALL", "rec"]);
+  assert.equal(u[0].reason, "Removed to make room for new item X"); assert.equal(u[0].addedBy, "Reset agent"); assert.equal(u[0].sourceRef, undefined);
+  assert.equal(u[2].source, "assortment"); assert.equal(u[2].sourceRef, "prop1");
+  assert.deepEqual(unplacedFromDraft([], [], sections), []);
+});
 test("an item that fits nowhere is named, and a protected item is never the one that is dropped", () => {
   const tall = prod("TALL", "Premium", { dims: { w: 4, h: 100, d: 3 } });
   const pog = planogram([sec("s1", [fx("low", 12, [pl("P1"), pl("TALL")]), fx("eye", 60, [])])]);
   const r = computeMajorReset(pog, { products: [...products, tall], fixtures: [shelfDef], performance: { ...performance, TALL: rec(5) }, segmentFieldIds: FIELDS, weeks: 13 });
-  assert.ok(r.skipped.some((s) => s.productId === "TALL" && /drop off the planogram/.test(s.reason)));
+  assert.ok(r.skipped.some((s) => s.productId === "TALL" && /Unplaced list/.test(s.reason) && s.toUnplaced === true));
   assert.equal(r.movement.unplaced, 1);
   const narrow = { id: "narrow", type: "Shelf", name: "Narrow", dims: { w: 24, h: 2, d: 20 } };
   const tight = planogram([sec("s1", [fx("only", 12, Object.keys(sales).map((p) => pl(p, 3)), "narrow")])]);

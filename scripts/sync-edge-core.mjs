@@ -45,6 +45,8 @@ const ROOTS = [
   "getResetThreshold",
   "applyResetDraftChanges",
   "makePlanogramVersion",
+  "placedProductIds",
+  "unplacedFromDraft",
   "effectivePlanogramStatus",
   "getFamilyMasterId",
   "getFamilyMembers",

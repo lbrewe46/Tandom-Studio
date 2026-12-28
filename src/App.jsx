@@ -196,6 +196,7 @@ function makePlanogramVersion(source, existingList, id) {
     masterId,
     versionNumber: nextVersion,
     sections: cloneSectionsWithNewIds(source.sections),
+    unplaced: [], // only what is on the shelves carries forward; the old version keeps its own unplaced list
     status: "wip",
     eventDate: "",
     publishedAt: undefined,
@@ -259,6 +260,34 @@ function getAttrByLabel(product, schema, labelCandidates) {
   if (!field) return "";
   const v = product.attributes?.[field.id];
   return v === undefined || v === null || v === "" ? "" : String(v);
+}
+
+// Category and Subcategory choices for filtering the product library, with how many products each holds. Subcategories narrow to the chosen category.
+function productFilterOptions(products, schema, category = "") {
+  const count = (list) => { const m = new Map(); for (const v of list) if (v) m.set(v, (m.get(v) || 0) + 1); return [...m.entries()].sort((a, b) => a[0].localeCompare(b[0], undefined, { sensitivity: "base" })).map(([value, n]) => ({ value, n })); };
+  const real = (products || []).filter((p) => !p.isPlaceholder);
+  const hasCategory = (schema || []).some((f) => f.label.trim().toLowerCase() === "category");
+  const hasSub = (schema || []).some((f) => f.label.trim().toLowerCase() === "subcategory");
+  const cats = count(real.map((p) => getAttrByLabel(p, schema, ["category"])));
+  const subs = count(real.filter((p) => !category || getAttrByLabel(p, schema, ["category"]) === category).map((p) => getAttrByLabel(p, schema, ["subcategory"])));
+  const blank = real.filter((p) => !getAttrByLabel(p, schema, ["category"])).length;
+  return { hasCategory, hasSub, categories: cats, subcategories: subs, noCategory: blank };
+}
+const NO_CATEGORY = "__none__";
+// Product search: every word typed must appear somewhere on the product: name, SKU, or the value of any attribute
+// (UPC, brand, category, size, vendor, color...). "tide 64" finds a Tide item whose size says 64.
+function productMatchesQuery(p, query, extra = "") {
+  const terms = String(query || "").toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return true;
+  const hay = [p.name, p.sku, extra, ...Object.values(p.attributes || {}).map((v) => (v !== null && typeof v === "object" ? JSON.stringify(v) : v))]
+    .filter((v) => v !== undefined && v !== null && v !== "").map((v) => String(v).toLowerCase()).join("\u0001");
+  return terms.every((t) => hay.includes(t));
+}
+
+function matchesProductFilter(p, schema, category, subcategory) {
+  if (category) { const c = getAttrByLabel(p, schema, ["category"]); if (category === NO_CATEGORY ? !!c : c !== category) return false; }
+  if (subcategory && getAttrByLabel(p, schema, ["subcategory"]) !== subcategory) return false;
+  return true;
 }
 
 // resolves a product's (or parsed-row's) unique key per the global Product Primary Key setting
@@ -1288,10 +1317,10 @@ function ProductForm({ schema, initial, primaryKeyField, imageRepo, upcLookup, o
       </div>
 
       <div>
-        <label className={labelCls}>Dimensions (inches, W × H × D — as faced to customer)</label>
+        <label className={labelCls}>Dimensions (inches, H × W × D — as faced to customer)</label>
         <div className="grid grid-cols-3 gap-3">
-          <input type="number" min="0.1" step="0.1" className={inputCls} value={dims.w} onChange={(e) => setDims({ ...dims, w: e.target.value })} placeholder="Width" />
           <input type="number" min="0.1" step="0.1" className={inputCls} value={dims.h} onChange={(e) => setDims({ ...dims, h: e.target.value })} placeholder="Height" />
+          <input type="number" min="0.1" step="0.1" className={inputCls} value={dims.w} onChange={(e) => setDims({ ...dims, w: e.target.value })} placeholder="Width" />
           <input type="number" min="0.1" step="0.1" className={inputCls} value={dims.d} onChange={(e) => setDims({ ...dims, d: e.target.value })} placeholder="Depth" />
         </div>
       </div>
@@ -1373,7 +1402,7 @@ function ProductForm({ schema, initial, primaryKeyField, imageRepo, upcLookup, o
 /* Excel template + bulk import for the product library                */
 /* ------------------------------------------------------------------ */
 
-const CORE_PRODUCT_HEADERS = ["Name", "SKU", "Width (in)", "Height (in)", "Depth (in)"];
+const CORE_PRODUCT_HEADERS = ["Name", "SKU", "Height (in)", "Width (in)", "Depth (in)"];
 
 function downloadProductTemplate(schema) {
   const headers = [...CORE_PRODUCT_HEADERS, ...schema.map((f) => f.label)];
@@ -1386,8 +1415,8 @@ function downloadProductTemplate(schema) {
     ["Field", "Type", "Notes"],
     ["Name", "Text", "Required"],
     ["SKU", "Text", "Optional"],
-    ["Width (in)", "Number", "Required — front-facing width"],
     ["Height (in)", "Number", "Required"],
+    ["Width (in)", "Number", "Required — front-facing width"],
     ["Depth (in)", "Number", "Required"],
     ...schema.map((f) => [
       f.label,
@@ -1851,7 +1880,7 @@ function getProductColumnLabel(columnId, schema) {
 function getProductColumnValue(p, columnId, schema) {
   if (columnId === "name") return p.name;
   if (columnId === "sku") return p.sku || "—";
-  if (columnId === "dims") return `${p.dims.w}×${p.dims.h}×${p.dims.d} in`;
+  if (columnId === "dims") return `${p.dims.h}×${p.dims.w}×${p.dims.d} in`;
   const field = schema.find((f) => f.id === columnId);
   if (!field) return "—";
   const v = p.attributes?.[columnId];
@@ -1961,6 +1990,9 @@ function ProductLibrary({ schema, products, primaryKeyField, imageRepo, upcLooku
   const resizingRef = useRef(null);
   const [query, setQuery] = useState("");
   const [pendingOnly, setPendingOnly] = useState(false);
+  const [categoryFilter, setCategoryFilter] = useState("");
+  const [subcategoryFilter, setSubcategoryFilter] = useState("");
+  const filterOpts = React.useMemo(() => productFilterOptions(products, schema, categoryFilter), [products, schema, categoryFilter]);
   const pendingCount = React.useMemo(() => products.filter((p) => p.pendingApproval).length, [products]);
   // Admin-only bulk delete: checkbox selection, Select All (everything the current search/filter shows), Delete Selected
   const [selectedForDelete, setSelectedForDelete] = useState(() => new Set());
@@ -1972,18 +2004,10 @@ function ProductLibrary({ schema, products, primaryKeyField, imageRepo, upcLooku
     return products.filter((p) => {
       if (p.isPlaceholder) return false;
       if (pendingOnly && !p.pendingApproval) return false;
-      if (!q) return true;
-      if (p.name && p.name.toLowerCase().includes(q)) return true;
-      if (p.sku && String(p.sku).toLowerCase().includes(q)) return true;
-      if (p.attributes) {
-        for (const key in p.attributes) {
-          const v = p.attributes[key];
-          if (v !== undefined && v !== null && String(v).toLowerCase().includes(q)) return true;
-        }
-      }
-      return false;
+      if (!matchesProductFilter(p, schema, categoryFilter, subcategoryFilter)) return false;
+      return productMatchesQuery(p, q);
     });
-  }, [products, query, pendingOnly]);
+  }, [products, query, pendingOnly, categoryFilter, subcategoryFilter, schema]);
   const [sortColumn, setSortColumn] = useState(null); // colId, or null = unsorted (creation order)
   const [sortDirection, setSortDirection] = useState("asc");
   const handleColumnSortClick = (colId) => {
@@ -2321,6 +2345,22 @@ function ProductLibrary({ schema, products, primaryKeyField, imageRepo, upcLooku
               onChange={(e) => setQuery(e.target.value)}
             />
           </div>
+          {filterOpts.hasCategory && (
+            <select className={inputCls + " w-auto max-w-[14rem]"} value={categoryFilter} onChange={(e) => { setCategoryFilter(e.target.value); setSubcategoryFilter(""); }} aria-label="Filter by category" data-testid="filter-category">
+              <option value="">All categories ({filterOpts.categories.reduce((n, c) => n + c.n, 0) + filterOpts.noCategory})</option>
+              {filterOpts.categories.map((c) => <option key={c.value} value={c.value}>{c.value} ({c.n})</option>)}
+              {filterOpts.noCategory > 0 && <option value={NO_CATEGORY}>No category ({filterOpts.noCategory})</option>}
+            </select>
+          )}
+          {filterOpts.hasSub && filterOpts.subcategories.length > 0 && categoryFilter !== NO_CATEGORY && (
+            <select className={inputCls + " w-auto max-w-[14rem]"} value={subcategoryFilter} onChange={(e) => setSubcategoryFilter(e.target.value)} aria-label="Filter by subcategory" data-testid="filter-subcategory">
+              <option value="">All subcategories</option>
+              {filterOpts.subcategories.map((c) => <option key={c.value} value={c.value}>{c.value} ({c.n})</option>)}
+            </select>
+          )}
+          {(categoryFilter || subcategoryFilter) && (
+            <button className="text-xs text-slate-500 hover:text-slate-800 underline" onClick={() => { setCategoryFilter(""); setSubcategoryFilter(""); }}>Clear filters</button>
+          )}
           {pendingCount > 0 && (
             <>
               <button
@@ -2370,7 +2410,7 @@ function ProductLibrary({ schema, products, primaryKeyField, imageRepo, upcLooku
         </div>
       ) : filteredProducts.length === 0 ? (
         <div className="text-sm text-slate-400 italic border border-dashed border-slate-300 rounded-lg p-8 text-center">
-          {pendingOnly ? "No products are pending approval." : `No products match "${query}".`}
+          {pendingOnly ? "No products are pending approval." : query ? `No products match "${query}"${categoryFilter || subcategoryFilter ? " in the chosen category" : ""}.` : "No products in the chosen category."}
         </div>
       ) : viewMode === "list" ? (
         <div>
@@ -2486,7 +2526,7 @@ function ProductLibrary({ schema, products, primaryKeyField, imageRepo, upcLooku
                   {p.pendingApproval && <span className="shrink-0 text-[9px] font-bold uppercase tracking-wide bg-amber-100 text-amber-700 border border-amber-300 rounded px-1 py-0.5">Pending</span>}
                 </div>
                 <div className="text-xs text-slate-400 font-mono">{p.sku || "—"}</div>
-                <div className="text-xs text-slate-500 mt-0.5">{p.dims.w}×{p.dims.h}×{p.dims.d} in</div>
+                <div className="text-xs text-slate-500 mt-0.5">{p.dims.h}×{p.dims.w}×{p.dims.d} in</div>
                 <div className="flex gap-2 mt-1.5">
                   <button className="text-xs text-amber-600 font-medium hover:underline" onClick={() => setEditing(p)}>Edit</button>
                   <button className="text-xs text-red-500 font-medium hover:underline" onClick={() => onDelete(p.id)}>Delete</button>
@@ -2547,10 +2587,10 @@ function FixtureForm({ schema, initial, onSave, onCancel }) {
         </Field>
       </div>
       <div>
-        <label className={labelCls}>Dimensions (inches, W × H × D) — snapped to 1&quot; notches</label>
+        <label className={labelCls}>Dimensions (inches, H × W × D) — snapped to 1&quot; notches</label>
         <div className="grid grid-cols-3 gap-3">
-          <input type="number" min="1" step="1" className={inputCls} value={dims.w} onChange={(e) => setDims({ ...dims, w: e.target.value })} placeholder="Width" />
           <input type="number" min="1" step="1" className={inputCls} value={dims.h} onChange={(e) => setDims({ ...dims, h: e.target.value })} placeholder="Height" />
+          <input type="number" min="1" step="1" className={inputCls} value={dims.w} onChange={(e) => setDims({ ...dims, w: e.target.value })} placeholder="Width" />
           <input type="number" min="1" step="1" className={inputCls} value={dims.d} onChange={(e) => setDims({ ...dims, d: e.target.value })} placeholder="Depth" />
         </div>
       </div>
@@ -2687,7 +2727,7 @@ function FixtureLibrary({ schema, fixtures, onCreate, onUpdate, onDelete }) {
               <tr className="border-b border-slate-200 bg-slate-50">
                 <th className="text-left font-semibold text-slate-500 uppercase tracking-wide px-3 py-2 whitespace-nowrap">Name</th>
                 <th className="text-left font-semibold text-slate-500 uppercase tracking-wide px-3 py-2 whitespace-nowrap">Type</th>
-                <th className="text-left font-semibold text-slate-500 uppercase tracking-wide px-3 py-2 whitespace-nowrap">Dimensions (W×H×D)</th>
+                <th className="text-left font-semibold text-slate-500 uppercase tracking-wide px-3 py-2 whitespace-nowrap">Dimensions (H×W×D)</th>
                 <th className="px-3 py-2"></th>
               </tr>
             </thead>
@@ -2696,7 +2736,7 @@ function FixtureLibrary({ schema, fixtures, onCreate, onUpdate, onDelete }) {
                 <tr key={f.id} className="hover:bg-slate-50">
                   <td className="px-3 py-2 font-medium text-slate-800 whitespace-nowrap">{f.name}</td>
                   <td className="px-3 py-2 whitespace-nowrap"><span className="text-[10px] uppercase tracking-wide bg-slate-100 text-slate-500 rounded px-1.5 py-0.5">{f.type}</span></td>
-                  <td className="px-3 py-2 text-slate-500 whitespace-nowrap">{f.dims.w}×{f.dims.h}×{f.dims.d} in</td>
+                  <td className="px-3 py-2 text-slate-500 whitespace-nowrap">{f.dims.h}×{f.dims.w}×{f.dims.d} in</td>
                   <td className="px-3 py-2 text-right whitespace-nowrap">
                     <button className="text-xs text-amber-600 font-medium hover:underline mr-3" onClick={() => setEditing(f)}>Edit</button>
                     <button className="text-xs text-slate-500 font-medium hover:underline mr-3" onClick={() => onCreate({ ...f, id: uid("fix"), name: `${f.name} (Copy)` })}>Copy</button>
@@ -2718,7 +2758,7 @@ function FixtureLibrary({ schema, fixtures, onCreate, onUpdate, onDelete }) {
                 </div>
                 <span className="shrink-0 text-[10px] uppercase tracking-wide bg-slate-100 text-slate-500 rounded px-1.5 py-0.5">{f.type}</span>
               </div>
-              <div className="text-xs text-slate-500 mt-1">{f.dims.w}×{f.dims.h}×{f.dims.d} in</div>
+              <div className="text-xs text-slate-500 mt-1">{f.dims.h}×{f.dims.w}×{f.dims.d} in</div>
               <div className="flex gap-2 mt-1.5">
                 <button className="text-xs text-amber-600 font-medium hover:underline" onClick={() => setEditing(f)}>Edit</button>
                 <button className="text-xs text-slate-500 font-medium hover:underline" onClick={() => onCreate({ ...f, id: uid("fix"), name: `${f.name} (Copy)` })}>Copy</button>
@@ -3767,10 +3807,7 @@ function CoverageGapsModule({ products, planograms, stores, productSchema }) {
     }));
     if (q) {
       rows = rows.filter((r) =>
-        r.product.name.toLowerCase().includes(q) ||
-        (r.product.sku || "").toLowerCase().includes(q) ||
-        r.category.toLowerCase().includes(q) ||
-        r.brand.toLowerCase().includes(q)
+        productMatchesQuery(r.product, q, r.category + " " + r.brand)
       );
     }
     rows.sort((a, b) => {
@@ -4416,7 +4453,8 @@ const HELP_SECTIONS = [
     id: "editorBasics",
     title: "Planogram Editor Basics",
     blocks: [
-      { type: "p", text: "A planogram is organized into **sections**, each holding a vertical stack of **fixtures** — Shelf, Pegboard, Hook Rail, Basket, or Divider Bar — snapped to 1-inch notches. Drag a fixture from the library into a section to add it, and drag it up or down to reslot it to a new notch position." },
+      { type: "p", text: "A planogram is organized into **sections**, each holding a vertical stack of **fixtures** — Shelf, Pegboard, Hook Rail, Basket, or Divider Bar — snapped to 1-inch notches. Drag a fixture from the library into a section to add it, and drag it up or down to reslot it to a new notch position. A fixture that is deeper than the planogram can't be added: the Add Fixture box says the shelf selected will not fit in the planogram dimensions and disables Add until you pick a shallower fixture or increase the planogram's depth. To delete a selected fixture or product, use the **trash can** at the top of the right-hand panel (the Remove button at the bottom does the same)." },
+      { type: "p", text: "**Unplaced products.** A product that was on the planogram but didn't make the final cut can be kept in the planogram's **Unplaced** list instead of vanishing. Select the product on the shelf and choose **Move to unplaced** (the Remove button deletes it for good). Open the **Unplaced** tab in the Product Library panel to see the list with the date and reason, drag an item onto a shelf to place it (it leaves the list), or click the X to drop it from the list. Unplaced products use no space and count in no sales, space or performance figures. When you create a new version, only the products on the shelves carry forward; the new version starts with an empty Unplaced list, and the old version keeps its own. When an AI draft (a major reset, or an assortment draft) is approved, the items it could not fit, and any it removed to make room, go on the new version's Unplaced list automatically with the reason. Drafts only write to the list; they never read an older version's list. A **# Unplaced** column is available in the Planograms list (turn it on in the column picker)." },
       { type: "p", text: "**Starting a planogram.** On the New Planogram form, enter the **Number of Sections** and **Section Width** (48 in is a standard 4 ft section), plus the **Height**, **Depth** and **Base**. Tandom builds the sections for you, and the gondola is as wide as its sections: 2 sections of 48 in make a 96 in gondola. The form shows the width it will build. You can add more with **Add Section** (the dashed button after the last section, or in the Planogram Attributes tab), and rename, resize, reorder or delete any section afterwards." },
       { type: "p", text: "Products come from the Product Library and are placed by dragging them onto a fixture. On a shelf, products pack left to right; on a pegboard, drop a product onto an open peg position." },
       { type: "p", text: "Each product's **Overhang Allowance** controls how far it can extend past a shelf's edge before being flagged as overflow, and its **Squeeze Factor** controls how tightly it can be compressed against neighbors when space is tight — both are set per product in the Product Library." },
@@ -4463,6 +4501,8 @@ const HELP_SECTIONS = [
     id: "productLibrary",
     title: "Product Library Basics",
     blocks: [
+      { type: "p", text: "**Filtering by category.** When your Product Attribute Fields include **Category** (and optionally **Subcategory**), the Product Library has a Category drop-down beside the search box, with the number of products in each, and a Subcategory drop-down that narrows to the chosen category. Products with no category are listed under *No category*. Filters work together with the search box, **Select All** applies to what the filters show, and **Clear filters** resets them. The Product Library panel beside the planogram editor has the same Category drop-down." },
+      { type: "p", text: "**Searching products.** Search looks at the name, SKU and the value of every attribute (UPC, brand, category, size, vendor, color and any field you add). Type several words and a product must match all of them, in any order, so \"tide 64\" finds a Tide item whose size is 64. The same search is used in the Product Library, the editor's product panel, the picker for products to cap with, and the list of products not on any planogram." },
       { type: "p", text: "Products created or imported from an external system (like a PSA import) land flagged **Pending Approval**; a filter chip shows the count, and bulk \"Approve All\" / \"Delete All\" actions clear the queue." },
       { type: "p", text: "The library supports a **column picker** (toggle columns on/off, drag to reorder, drag to resize), Grid and List view toggles, full-text search across name/SKU/every attribute, and sortable columns." },
       { type: "p", text: "Bulk import/export runs through an Excel workbook: **Download Template** generates a spreadsheet with columns matching your current attribute schema, and **Upload Products** reads a filled-in workbook back in, matching existing products by SKU or UPC (whichever is set as your Primary Key) and creating anything new." },
@@ -4502,7 +4542,7 @@ const HELP_SECTIONS = [
     id: "fixtureLibrary",
     title: "Fixture Library",
     blocks: [
-      { type: "p", text: "A fixture is a reusable template: **Name**, **Type** (Shelf, Pegboard, Hook Rail, Basket, or Divider Bar), **Dimensions** (W × H × D in inches, snapped to 1\" notches), and any custom attributes from the Fixture Attribute Fields schema (configured in Settings)." },
+      { type: "p", text: "A fixture is a reusable template: **Name**, **Type** (Shelf, Pegboard, Hook Rail, Basket, or Divider Bar), **Dimensions** (H × W × D in inches, snapped to 1\" notches), and any custom attributes from the Fixture Attribute Fields schema (configured in Settings)." },
       { type: "p", text: "Fixtures imported from an external system land flagged Pending Approval, the same as products, and need to be approved — individually or in bulk — before they're fully part of the library. The library offers Grid/List views and search by name or type." },
     ],
   },
@@ -5090,7 +5130,7 @@ function mapProSpaceImport(parsed, { existingProducts, existingFixtures, product
     if (existing) { fixtureIdByShape[key] = existing.id; matchedFixtureCount++; return existing.id; }
     const draft = {
       id: uid("fix"),
-      name: `${type} ${dims.w.toFixed(0)}×${dims.h.toFixed(0)}×${dims.d.toFixed(0)}in (ProSpace)`,
+      name: `${type} ${dims.h.toFixed(0)}×${dims.w.toFixed(0)}×${dims.d.toFixed(0)}in (ProSpace)`,
       type,
       dims,
       attributes: {},
@@ -5349,7 +5389,7 @@ function DraftProductPicker({ products, upcOf, onPick, onClose }) {
   const results = React.useMemo(() => {
     const s = q.trim().toLowerCase();
     if (!s) return [];
-    return products.filter((p) => !p.isPlaceholder && (p.name.toLowerCase().includes(s) || String(upcOf(p) || p.sku || "").toLowerCase().includes(s))).slice(0, 8);
+    return products.filter((p) => !p.isPlaceholder && productMatchesQuery(p, s, String(upcOf(p) || ""))).slice(0, 8);
   }, [q, products]);
   return (
     <div className="mt-1 border border-slate-200 rounded bg-white p-1.5 shadow-sm">
@@ -5717,7 +5757,7 @@ function ProSpaceImportModal({ products, fixtures, productSchema, onClose, onImp
                     <div className="min-w-0">
                       <div className="font-semibold text-sm text-slate-800">{pg.name}</div>
                       <div className="text-xs text-slate-500">
-                        {fileSummaries.length > 1 && pg.sourceFileName ? `${pg.sourceFileName} · ` : ""}{pg.dims.w}×{pg.dims.h}×{pg.dims.d} in · {pg.sections.length} section{pg.sections.length !== 1 ? "s" : ""} · {fixtureCount} fixture{fixtureCount !== 1 ? "s" : ""} · {placementCount} placement{placementCount !== 1 ? "s" : ""}
+                        {fileSummaries.length > 1 && pg.sourceFileName ? `${pg.sourceFileName} · ` : ""}{pg.dims.h}×{pg.dims.w}×{pg.dims.d} in · {pg.sections.length} section{pg.sections.length !== 1 ? "s" : ""} · {fixtureCount} fixture{fixtureCount !== 1 ? "s" : ""} · {placementCount} placement{placementCount !== 1 ? "s" : ""}
                       </div>
                     </div>
                   </label>
@@ -5782,9 +5822,9 @@ function NewPlanogramForm({ existingCategories, planogramSchema, onCreate, onCan
         </Field>
       </div>
       <div className="grid grid-cols-2 gap-3">
+        <Field label="Gondola Height (in)"><input type="number" className={inputCls} value={h} onChange={(e) => setH(e.target.value)} /></Field>
         <Field label="Number of Sections"><input type="number" min="0" max="40" className={inputCls} value={count} onChange={(e) => setCount(e.target.value)} /></Field>
         <Field label="Section Width (in)"><input type="number" min="1" className={inputCls} value={secW} onChange={(e) => setSecW(e.target.value)} /></Field>
-        <Field label="Gondola Height (in)"><input type="number" className={inputCls} value={h} onChange={(e) => setH(e.target.value)} /></Field>
         <Field label="Depth (in)"><input type="number" className={inputCls} value={d} onChange={(e) => setD(e.target.value)} /></Field>
         <Field label="Base Height (in)"><input type="number" className={inputCls} value={base} onChange={(e) => setBase(e.target.value)} /></Field>
       </div>
@@ -5834,6 +5874,7 @@ const PLANOGRAM_LIST_COLUMNS = [
   { id: "cluster", label: "Cluster", editable: true, defaultOn: true },
   { id: "eventDate", label: "Event Date", editable: true, type: "date", defaultOn: true },
   { id: "sections", label: "# Sections", defaultOn: true },
+  { id: "unplaced", label: "# Unplaced", defaultOn: false },
   { id: "stores", label: "Stores assigned", defaultOn: true },
   { id: "dims", label: "Size (in)", defaultOn: false },
 ];
@@ -6208,7 +6249,8 @@ function PlanogramList({ planograms, stores, products, fixtures, productSchema, 
                     }
                     if (c.id === "status") return <PlanogramStatusBadge status={effectivePlanogramStatus(p)} />;
                     if (c.id === "sections") return <span className="text-slate-500">{p.sections.length}</span>;
-                    if (c.id === "dims") return <span className="text-slate-500 font-mono">{p.dims.w}×{p.dims.h}×{p.dims.d}</span>;
+                    if (c.id === "unplaced") return <span className="text-slate-500">{(p.unplaced || []).length}</span>;
+                    if (c.id === "dims") return <span className="text-slate-500 font-mono">{p.dims.h}×{p.dims.w}×{p.dims.d}</span>;
                     if (c.id === "stores") {
                       const n = validStoreIds(p, stores).length;
                       return (
@@ -6290,7 +6332,7 @@ function PlanogramList({ planograms, stores, products, fixtures, productSchema, 
                   {p.category && <span className="text-[10px] font-semibold uppercase tracking-wide rounded-full px-2 py-0.5" style={{ background: hashColor(p.category) + "33", color: hashColor(p.category) }}>{p.category}</span>}
                 </div>
               </div>
-              <div className="text-xs text-slate-500 mt-1 font-mono">{p.dims.w}×{p.dims.h}×{p.dims.d} in · base {p.base}in</div>
+              <div className="text-xs text-slate-500 mt-1 font-mono">{p.dims.h}×{p.dims.w}×{p.dims.d} in · base {p.base}in</div>
               <div className="text-xs text-slate-400 mt-1 flex items-center gap-3">
                 <span>{p.sections.length} section{p.sections.length !== 1 ? "s" : ""}</span>
                 {p.eventDate && <span className="flex items-center gap-1"><CalendarDays size={11} /> {p.eventDate}</span>}
@@ -6492,6 +6534,37 @@ function getAutoStackHigh(product, placement, products, clearanceIn) {
 // Re-fits every placement marked autoStack to the headroom its shelf has right now, so stacks grow and
 // shrink on their own when a shelf above moves or a product is moved/added. Returns the same
 // planogram object when nothing changed. Pegboards are skipped (products hang, they don't stack).
+// Every product that is on a shelf of these sections (a cap on top of a stack counts too).
+function placedProductIds(sections) {
+  const ids = new Set();
+  for (const sec of sections || []) for (const fx of sec.fixtures || []) for (const pl of fx.placements || []) { if (pl.productId) ids.add(pl.productId); if (pl.cap?.productId) ids.add(pl.cap.productId); }
+  return ids;
+}
+// The planogram's unplaced list after its sections changed: add the new entries, and drop any whose product is now on a shelf.
+function nextUnplaced(planogram, sections, add = []) {
+  const placed = placedProductIds(sections);
+  const have = new Set((planogram.unplaced || []).map((u) => u.productId));
+  const merged = [...(planogram.unplaced || []), ...add.filter((e) => !have.has(e.productId))];
+  return merged.filter((u) => !placed.has(u.productId));
+}
+
+// What a reset agent's draft puts on the new version's Unplaced list: items it flagged as not fitting (skipped entries with
+// toUnplaced) and items it took off a shelf to make room (delete changes with toUnplaced). Nothing already on a shelf of the
+// result is listed, and a product is listed once. Never reads a previous version's list.
+function unplacedFromDraft(changes, skipped, sections, { actor = "Reset agent", proposalId = null, now = new Date().toISOString() } = {}) {
+  const onShelf = placedProductIds(sections);
+  const seen = new Set();
+  const out = [];
+  const take = (x, fallbackReason, fallbackSource) => {
+    if (!x || !x.toUnplaced || !x.productId || onShelf.has(x.productId) || seen.has(x.productId)) return;
+    seen.add(x.productId);
+    out.push({ id: uid("unp"), productId: x.productId, source: x.source || fallbackSource, ...(proposalId && (x.source || fallbackSource) === "assortment" ? { sourceRef: proposalId } : {}), reason: x.unplacedReason || fallbackReason, addedAt: now, addedBy: actor });
+  };
+  (changes || []).filter((c) => c.type === "delete").forEach((c) => take(c, "Removed to make room", "removed"));
+  (skipped || []).forEach((s) => take(s, "Did not fit", "removed"));
+  return out;
+}
+
 function refitAutoStacks(planogram, fixtureDefs, products) {
   let changed = false;
   const sections = (planogram.sections || []).map((sec) => {
@@ -7475,9 +7548,10 @@ function FixtureBar({
           bottom: bottomIn * scale,
           width: widthIn * scale,
           height: Math.max(heightIn * scale, 3),
-          background: dragging ? "#60a5fa" : visualOverflow ? "#f87171" : "#94a3b8",
+          background: dragging ? "#60a5fa" : visualOverflow ? "#f87171" : !readOnly && selected ? "#2563eb" : "#94a3b8",
           borderTop: "1px solid #64748b",
-          boxShadow: dragging ? "0 4px 10px rgba(0,0,0,0.25)" : "none",
+          // an inline box-shadow overrides the ring classes, so the selected / drop / group states are drawn here
+          boxShadow: !readOnly && dropHover ? "0 0 0 3px #fbbf24" : dragging ? "0 4px 10px rgba(0,0,0,0.25), 0 0 0 2px #3b82f6" : !readOnly && selected ? "0 0 0 2px #ffffff, 0 0 0 4px #2563eb, 0 0 10px 3px rgba(37,99,235,0.55)" : !readOnly && groupSelected ? "0 0 0 2px #3b82f6" : "none",
           transition: dragging ? "none" : "bottom 80ms ease-out",
         }}
         title={
@@ -7793,8 +7867,9 @@ function PegboardPanel({
           background: "#c2b8a3",
           backgroundImage: "radial-gradient(circle, #8a7d63 1px, transparent 1.5px)",
           backgroundSize: `${scale}px ${scale}px`,
-          border: "1px dashed #8a7d63",
-          boxShadow: dragging ? "0 4px 10px rgba(0,0,0,0.25)" : "none",
+          border: !readOnly && selected ? "2px solid #2563eb" : "1px dashed #8a7d63",
+          // an inline box-shadow overrides the ring classes, so the selected / drop / group states are drawn here
+          boxShadow: !readOnly && dropHoverXY ? "0 0 0 3px #fbbf24" : dragging ? "0 4px 10px rgba(0,0,0,0.25), 0 0 0 2px #3b82f6" : !readOnly && selected ? "0 0 0 2px #ffffff, 0 0 0 4px #2563eb, 0 0 10px 3px rgba(37,99,235,0.55)" : !readOnly && groupSelected ? "0 0 0 2px #3b82f6" : "none",
           transition: dragging ? "none" : "bottom 80ms ease-out",
         }}
         title={fixtureDef ? `${fixtureDef.name} (Pegboard) — 1in peg grid; drop a product anywhere on the panel, drag the panel to reposition it, drag a shelf fixture onto it to mount that shelf here, or Ctrl/Cmd+drag anywhere in the section to rubberband-select several products or fixtures and move them together` : "Missing fixture"}
@@ -8183,10 +8258,13 @@ function SectionColumn({
   );
 }
 
-function AddFixturePopover({ fixtures, onAdd, onClose, sectionName }) {
+function AddFixturePopover({ fixtures, onAdd, onClose, sectionName, planogramDepthIn = null }) {
   const [fixtureId, setFixtureId] = useState(fixtures[0]?.id || "");
   const [notchY, setNotchY] = useState(12);
   const [xOffset, setXOffset] = useState(0);
+  // a fixture deeper than the planogram cannot sit in it
+  const tooDeep = (f) => planogramDepthIn != null && Number(f?.dims?.d) > Number(planogramDepthIn) + 0.001;
+  const chosen = fixtures.find((f) => f.id === fixtureId);
   if (fixtures.length === 0) {
     return (
       <div className="bg-white border border-slate-200 rounded-lg p-4 shadow-lg text-sm text-slate-500">
@@ -8200,9 +8278,14 @@ function AddFixturePopover({ fixtures, onAdd, onClose, sectionName }) {
       <h4 className="font-bold text-sm text-slate-800">Add fixture{sectionName ? ` to ${sectionName}` : " to section"}</h4>
       <Field label="Fixture">
         <select className={inputCls} value={fixtureId} onChange={(e) => setFixtureId(e.target.value)}>
-          {fixtures.map((f) => <option key={f.id} value={f.id}>{f.name} ({f.dims.w}×{f.dims.h}×{f.dims.d})</option>)}
+          {fixtures.map((f) => <option key={f.id} value={f.id}>{f.name} ({f.dims.h}×{f.dims.w}×{f.dims.d}){tooDeep(f) ? " – too deep" : ""}</option>)}
         </select>
       </Field>
+      {tooDeep(chosen) && (
+        <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-md px-2.5 py-2" role="alert" data-testid="fixture-too-deep">
+          The shelf selected will not fit in the planogram dimensions. {chosen.name} is {chosen.dims.d} in deep and this planogram is {planogramDepthIn} in deep. Choose a shallower fixture, or increase the planogram's depth.
+        </p>
+      )}
       <div className="grid grid-cols-2 gap-2">
         <Field label="Notch height (in from base)">
           <input type="number" step="1" min="0" className={inputCls} value={notchY} onChange={(e) => setNotchY(Math.round(Number(e.target.value)) || 0)} />
@@ -8213,7 +8296,7 @@ function AddFixturePopover({ fixtures, onAdd, onClose, sectionName }) {
       </div>
       <div className="flex justify-end gap-2 pt-1">
         <button className={btnGhost} onClick={onClose}>Cancel</button>
-        <button className={btnPrimary} onClick={() => onAdd({ id: uid("fxi"), fixtureId, notchY, xOffset, placements: [] })}>
+        <button className={btnPrimary} disabled={tooDeep(chosen)} onClick={() => onAdd({ id: uid("fxi"), fixtureId, notchY, xOffset, placements: [] })}>
           <Plus size={14} /> Add
         </button>
       </div>
@@ -8221,7 +8304,7 @@ function AddFixturePopover({ fixtures, onAdd, onClose, sectionName }) {
   );
 }
 
-function PlacementInspector({ placement, product, metrics, capFocus, onSelectBase, weeks, onChange, onRemove, onClose, isPegboard, pegboardHeightIn, products, clearanceIn, shelfDepthIn, dosTargetDays }) {
+function PlacementInspector({ placement, product, metrics, capFocus, onSelectBase, weeks, onChange, onRemove, onMoveToUnplaced, onClose, isPegboard, pegboardHeightIn, products, clearanceIn, shelfDepthIn, dosTargetDays }) {
   const [capQuery, setCapQuery] = useState("");
   const [swapQuery, setSwapQuery] = useState(""); // replacing a ? box with a real product
   const stack = product ? getStackDims(product, placement, products || []) : null;
@@ -8242,7 +8325,7 @@ function PlacementInspector({ placement, product, metrics, capFocus, onSelectBas
   const deep = stack?.deep || 1;
   const capMode = !placement.cap ? "none" : placement.cap.productId === "" || (placement.cap.productId && placement.cap.productId !== placement.productId) ? "other" : "same";
   const capMatches = capMode === "other" && capQuery.trim()
-    ? (products || []).filter((p) => p.id !== placement.productId && String(p.name).toLowerCase().includes(capQuery.trim().toLowerCase())).slice(0, 30)
+    ? (products || []).filter((p) => p.id !== placement.productId && productMatchesQuery(p, capQuery)).slice(0, 30)
     : [];
   const stepper = (label, value, patchFor, minV) => (
     <div className="flex items-center justify-between">
@@ -8266,7 +8349,10 @@ function PlacementInspector({ placement, product, metrics, capFocus, onSelectBas
     <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 w-72">
       <div className="flex items-center justify-between">
         <h4 className="font-bold text-sm text-slate-800 truncate">{capFocus ? capFocus.product.name : (product?.name || "Unknown product")}</h4>
-        <button onClick={onClose} className="text-slate-400 hover:text-slate-600"><X size={15} /></button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button onClick={onRemove} className="text-slate-400 hover:text-red-600" title="Remove this product from the fixture" aria-label="Remove this product from the fixture" data-testid="remove-product-top"><Trash2 size={15} /></button>
+          <button onClick={onClose} className="text-slate-400 hover:text-slate-600" title="Close" aria-label="Close"><X size={15} /></button>
+        </div>
       </div>
 
       {capFocus && (
@@ -8505,6 +8591,9 @@ function PlacementInspector({ placement, product, metrics, capFocus, onSelectBas
         );
       })()}
 
+      {onMoveToUnplaced && placement.productId && !product?.isPlaceholder && (
+        <button className={btnGhost + " w-full justify-center"} onClick={onMoveToUnplaced} title="Take it off the shelf but keep it on this planogram's Unplaced list" data-testid="move-to-unplaced"><Package size={13} /> Move to unplaced</button>
+      )}
       <button className={btnDanger + " w-full justify-center"} onClick={onRemove}><Trash2 size={13} /> Remove from fixture</button>
     </div>
   );
@@ -8542,7 +8631,7 @@ function ProductSummaryModal({ product, schema, planogram, products, fixtures, p
           </div>
           <div className="min-w-0 flex-1">
             <h3 className="font-bold text-lg text-slate-800">{product.name}</h3>
-            <p className="text-xs text-slate-500 font-mono">{product.sku ? `SKU ${product.sku} · ` : ""}{product.dims.w} × {product.dims.h} × {product.dims.d} in (W × H × D)</p>
+            <p className="text-xs text-slate-500 font-mono">{product.sku ? `SKU ${product.sku} · ` : ""}{product.dims.h} × {product.dims.w} × {product.dims.d} in (H × W × D)</p>
             {product.resetProtected && <span className="inline-block mt-1 text-[10px] font-semibold uppercase tracking-wide rounded-full px-2 py-0.5 bg-sky-50 text-sky-700 border border-sky-200">Core / Must-Carry</span>}
           </div>
           <button onClick={onClose} className="text-slate-400 hover:text-slate-600"><X size={18} /></button>
@@ -8612,10 +8701,15 @@ function scrollWithin(box, el) {
   else if (r.right > b.right) box.scrollLeft += r.right - b.right + 8;
 }
 
-function ProductLibraryPanel({ products, schema, selectedId, placedCounts, onSelect, onOpenSummary }) {
+function ProductLibraryPanel({ products, schema, selectedId, placedCounts, onSelect, onOpenSummary, unplaced = [], onClearUnplaced }) {
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState(false);
-  const filtered = products.filter((p) => !p.isPlaceholder && p.name.toLowerCase().includes(query.toLowerCase()));
+  const [categoryFilter, setCategoryFilter] = useState("");
+  const [showUnplaced, setShowUnplaced] = useState(false);
+  const productById = React.useMemo(() => new Map(products.map((x) => [x.id, x])), [products]);
+  const unplacedRows = unplaced.map((u) => ({ u, p: productById.get(u.productId) })).filter((x) => x.p);
+  const filterOpts = React.useMemo(() => productFilterOptions(products, schema, ""), [products, schema]);
+  const filtered = products.filter((p) => !p.isPlaceholder && productMatchesQuery(p, query) && matchesProductFilter(p, schema, categoryFilter, ""));
   const thumbRefs = useRef({});
   const rowRefs = useRef({});
 
@@ -8624,9 +8718,10 @@ function ProductLibraryPanel({ products, schema, selectedId, placedCounts, onSel
     if (!selectedId) return;
     const p = products.find((x) => x.id === selectedId);
     if (p && query && !p.name.toLowerCase().includes(query.toLowerCase())) { setQuery(""); return; }
+    if (p && categoryFilter && !matchesProductFilter(p, schema, categoryFilter, "")) { setCategoryFilter(""); return; }
     const row = rowRefs.current[selectedId];
     scrollWithin(row?.closest(".overflow-y-auto"), row);
-  }, [selectedId, query]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selectedId, query, categoryFilter]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className={`shrink-0 bg-white border border-slate-200 rounded-lg p-3 h-fit sticky top-4 flex flex-col transition-all ${expanded ? "w-80 max-h-[85vh]" : "w-56 max-h-[75vh]"}`}>
@@ -8637,13 +8732,48 @@ function ProductLibraryPanel({ products, schema, selectedId, placedCounts, onSel
         </button>
       </div>
       <p className="text-[11px] text-slate-400 mb-2">Drag a product onto a shelf to merchandise it. Click one to find it on the planogram; double-click for its summary.</p>
+      <div className="flex gap-1 mb-2" role="tablist">
+        <button role="tab" aria-selected={!showUnplaced} onClick={() => setShowUnplaced(false)} className={`flex-1 text-[11px] font-semibold rounded-md border px-2 py-1 ${!showUnplaced ? "bg-slate-800 border-slate-800 text-white" : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"}`}>Library</button>
+        <button role="tab" aria-selected={showUnplaced} onClick={() => setShowUnplaced(true)} data-testid="unplaced-tab" className={`flex-1 text-[11px] font-semibold rounded-md border px-2 py-1 ${showUnplaced ? "bg-slate-800 border-slate-800 text-white" : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"}`}>Unplaced ({unplacedRows.length})</button>
+      </div>
+      {showUnplaced && (
+        <div className="space-y-1.5 overflow-y-auto pr-1" data-testid="unplaced-list">
+          <p className="text-[11px] text-slate-400">Products that were on this planogram, or recommended for it, and are not on a shelf. They use no space and count in no sales. Drag one onto a shelf to place it.</p>
+          {unplacedRows.length === 0 && <p className="text-xs text-slate-400 italic">Nothing unplaced.</p>}
+          {unplacedRows.map(({ u, p }) => (
+            <div
+              key={u.id}
+              draggable
+              onDragStart={(e) => { e.dataTransfer.setData("text/plain", JSON.stringify({ kind: "product", productId: p.id })); e.dataTransfer.effectAllowed = "move"; }}
+              className="flex items-center gap-2 border border-slate-200 bg-slate-50 rounded-md px-2 py-1.5 cursor-grab active:cursor-grabbing"
+              title="Drag onto a shelf to place it"
+            >
+              <div className="w-8 h-8 rounded bg-white border border-slate-200 flex items-center justify-center overflow-hidden shrink-0">
+                {p.images?.front ? <img src={p.images.front} className="max-h-full max-w-full object-contain" /> : <div className="w-5 h-5 rounded" style={{ background: hashColor(p.name) }} />}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-semibold text-slate-700 truncate">{p.name}</div>
+                <div className="text-[10px] text-slate-400 truncate">{u.reason || "Unplaced"}{u.addedAt ? ` · ${String(u.addedAt).slice(0, 10)}` : ""}</div>
+              </div>
+              {onClearUnplaced && <button className="shrink-0 text-slate-300 hover:text-red-500" title="Remove from the unplaced list" aria-label="Remove from the unplaced list" onClick={() => onClearUnplaced(u.id)}><X size={13} /></button>}
+            </div>
+          ))}
+        </div>
+      )}
       <input
-        className={inputCls + " mb-2 text-xs"}
-        placeholder="Search products…"
+        className={inputCls + " mb-2 text-xs" + (showUnplaced ? " hidden" : "")}
+        placeholder="Search name, SKU, any attribute…"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
       />
-      <div className="space-y-1.5 overflow-y-auto pr-1">
+      {filterOpts.hasCategory && filterOpts.categories.length > 0 && (
+        <select className={inputCls + " mb-2 text-xs" + (showUnplaced ? " hidden" : "")} value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)} aria-label="Filter by category" data-testid="panel-filter-category">
+          <option value="">All categories</option>
+          {filterOpts.categories.map((c) => <option key={c.value} value={c.value}>{c.value} ({c.n})</option>)}
+          {filterOpts.noCategory > 0 && <option value={NO_CATEGORY}>No category ({filterOpts.noCategory})</option>}
+        </select>
+      )}
+      <div className={"space-y-1.5 overflow-y-auto pr-1" + (showUnplaced ? " hidden" : "")}>
         {products.length === 0 && (
           <p className="text-xs text-slate-400 italic">No products yet — add some in the Products tab.</p>
         )}
@@ -9171,7 +9301,7 @@ function ResetDraftReviewPanel({ planogram, onApprove, onDiscard, onBack, approv
           <div className="font-semibold">Major reset{draft.majorPlan?.planName ? ` for "${draft.majorPlan.planName}"` : ""}</div>
           <div>{draft.movement.items} items re-laid; {draft.movement.moved} change shelf ({draft.movement.pctMoved}%), {draft.movement.unchanged} stay on their shelf, {draft.movement.facingsChanged} get a different number of facings{draft.major.sectionsAdded ? `; ${draft.major.sectionsAdded} section${draft.major.sectionsAdded === 1 ? "" : "s"} added` : ""}.</div>
           <div className="text-xs mt-1">Blocks, biggest-selling first: {draft.major.blocks.map((b) => `${b.path} (${b.items})`).join(", ") || "none"}. Best sellers go on the shelf nearest {draft.major.eyeLevelIn}in (eye level).</div>
-          {skipped.length > 0 && <div className="text-xs mt-1 font-semibold text-red-700">{skipped.length} item{skipped.length === 1 ? "" : "s"} would drop off the planogram if you approve; they are listed under Skipped.</div>}
+          {skipped.length > 0 && <div className="text-xs mt-1 font-semibold text-red-700">{skipped.length} item{skipped.length === 1 ? "" : "s"} did not fit and go{skipped.length === 1 ? "es" : ""} on the new version's Unplaced list if you approve; they are listed under Skipped.</div>}
         </div>
       )}
       {changes.length === 0 && (
@@ -9185,6 +9315,7 @@ function ResetDraftReviewPanel({ planogram, onApprove, onDiscard, onBack, approv
       <Group title="Depth / case-pack fit" icon={Package} colorCls="text-sky-700" items={deepSet} />
       <Group title="Deletions" icon={Trash2} colorCls="text-red-700" items={deleted} />
       <Group title="Skipped" icon={AlertTriangle} colorCls="text-slate-500" items={skipped} />
+      {(deleted.some((c) => c.toUnplaced) || skipped.some((s) => s.toUnplaced)) && <p className="text-xs text-slate-500 -mt-2 mb-4" data-testid="draft-unplaced-note">Skipped items marked as not fitting, and items removed to make room, go on the new version's Unplaced list when you approve. They use no space and count in no sales.</p>}
       <Group title="Supply notes (no change made)" icon={Package} colorCls="text-slate-600" items={notes} />
       <div className="flex items-center gap-2 mt-6">
         <button className={btnDanger} disabled={busy} onClick={onDiscard}><Trash2 size={13} /> {discardLabel || "Discard Draft"}</button>
@@ -10086,7 +10217,12 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
   const planogramMarginPct = planogramTotals.totalSales > 0 ? (planogramTotals.grossProfit / planogramTotals.totalSales) * 100 : 0;
   const planogramUnitProfit = planogramTotals.totalUnits > 0 ? planogramTotals.grossProfit / planogramTotals.totalUnits : 0;
 
-  const mutateSections = (fn) => onUpdate(refitAutoStacks({ ...planogram, sections: fn(planogram.sections) }, fixtures, products));
+  const mutateSections = (fn, addUnplaced = []) => {
+    const sections = fn(planogram.sections);
+    const unplaced = nextUnplaced(planogram, sections, addUnplaced);
+    const had = (planogram.unplaced || []).length;
+    onUpdate(refitAutoStacks({ ...planogram, sections, ...(unplaced.length || had ? { unplaced } : {}) }, fixtures, products));
+  };
 
   const addSection = () => {
     mutateSections((secs) => [...secs, { id: uid("sec"), name: `Sec ${secs.length + 1}`, width: 48, fixtures: [] }]);
@@ -10353,6 +10489,14 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
     );
     setSelectedPlacement(null);
   };
+  // take a product off its shelf but keep it on the planogram's unplaced list (it was part of the planogram and did not make the final cut)
+  const moveToUnplaced = (sectionId, fxId, placementId) => {
+    const pl = findFixtureCtx(sectionId, fxId)?.fx.placements.find((p) => p.id === placementId);
+    const entry = pl ? { id: uid("unp"), productId: pl.productId, source: "removed", reason: "Removed by planner", addedAt: new Date().toISOString(), addedBy: "planner" } : null;
+    mutateSections((secs) => secs.map((s) => (s.id === sectionId ? { ...s, fixtures: s.fixtures.map((f) => (f.id === fxId ? { ...f, placements: f.placements.filter((p) => p.id !== placementId) } : f)) } : s)), entry && pl.productId ? [entry] : []);
+    setSelectedPlacement(null);
+  };
+  const clearUnplaced = (entryId) => onUpdate({ ...planogram, unplaced: (planogram.unplaced || []).filter((u) => u.id !== entryId) });
 
   // move an existing placement from one fixture to another, preserving its orientation/rotation/facings
   const movePlacement = (source, dest, insertIndex, pegCoords) => {
@@ -10714,8 +10858,8 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
               )}
             </div>
             <Field label="Section Count"><div className={inputCls + " w-24 bg-slate-50 font-mono text-slate-700"} title="Add or remove sections with Add Section and each section's own controls">{planogram.sections.length}</div></Field>
-            <Field label="Width (in)"><input type="number" className={inputCls + " w-24"} value={planogram.dims.w} onChange={(e) => onUpdate({ ...planogram, dims: { ...planogram.dims, w: Number(e.target.value) || 1 } })} /></Field>
             <Field label="Height (in)"><input type="number" className={inputCls + " w-24"} value={planogram.dims.h} onChange={(e) => onUpdate({ ...planogram, dims: { ...planogram.dims, h: Number(e.target.value) || 1 } })} /></Field>
+            <Field label="Width (in)"><input type="number" className={inputCls + " w-24"} value={planogram.dims.w} onChange={(e) => onUpdate({ ...planogram, dims: { ...planogram.dims, w: Number(e.target.value) || 1 } })} /></Field>
             <Field label="Depth (in)"><input type="number" className={inputCls + " w-24"} value={planogram.dims.d} onChange={(e) => onUpdate({ ...planogram, dims: { ...planogram.dims, d: Number(e.target.value) || 1 } })} /></Field>
             <Field label="Base (in)"><input type="number" className={inputCls + " w-24"} value={planogram.base} onChange={(e) => onUpdate({ ...planogram, base: Number(e.target.value) || 0 })} /></Field>
             <div className={`text-xs font-mono px-2 py-1 rounded ${totalSectionsWidth > planogram.dims.w ? "bg-red-50 text-red-600" : "bg-slate-50 text-slate-500"}`}>
@@ -10830,7 +10974,7 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
                 {planogram.cluster && <span className="text-xs font-semibold rounded-full px-2 py-0.5 bg-slate-100 text-slate-600 border border-slate-200">Cluster: {planogram.cluster}</span>}
               </div>
               <div className="text-sm text-slate-500 mt-1.5 flex items-center gap-4 flex-wrap">
-                <span className="font-mono">{planogram.dims.w}×{planogram.dims.h}×{planogram.dims.d} in · base {planogram.base}in</span>
+                <span className="font-mono">{planogram.dims.h}×{planogram.dims.w}×{planogram.dims.d} in · base {planogram.base}in</span>
                 {planogram.eventDate && <span className="flex items-center gap-1.5"><CalendarDays size={13} /> {planogram.eventDate}</span>}
                 {validStoreIds(planogram, stores).length > 0 && (
                   <span className="flex items-center gap-1.5"><Store size={13} /> {stores.filter((s) => planogram.storeIds.includes(s.id)).map((s) => s.name).join(", ")}</span>
@@ -10867,7 +11011,7 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
               >
                 <ChevronLeft size={12} className="text-slate-500" />
               </button>
-              <ProductLibraryPanel products={products} schema={productSchema} selectedId={libraryProductId} placedCounts={placedCounts} onSelect={selectLibraryProduct} onOpenSummary={setSummaryProductId} />
+              <ProductLibraryPanel products={products} schema={productSchema} unplaced={planogram.unplaced || []} onClearUnplaced={clearUnplaced} selectedId={libraryProductId} placedCounts={placedCounts} onSelect={selectLibraryProduct} onOpenSummary={setSummaryProductId} />
             </div>
           )
         )}
@@ -10959,7 +11103,7 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
                   {!presentMode && selectedSectionForAdd === section.id && (
                     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/20 p-4" onClick={() => setSelectedSectionForAdd(null)}>
                       <div onClick={(e) => e.stopPropagation()}>
-                        <AddFixturePopover sectionName={section.name} fixtures={fixtures} onClose={() => setSelectedSectionForAdd(null)} onAdd={(fx) => addFixtureToSection(section.id, fx)} />
+                        <AddFixturePopover sectionName={section.name} planogramDepthIn={planogram.dims.d} fixtures={fixtures} onClose={() => setSelectedSectionForAdd(null)} onAdd={(fx) => addFixtureToSection(section.id, fx)} />
                       </div>
                     </div>
                   )}
@@ -11019,13 +11163,17 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
               dosTargetDays={getDosTargetDays(planogram.category || "", dosTargets, placementCtx.product)}
               onChange={(patch) => updatePlacement(placementCtx.sec.id, placementCtx.fx.id, placementCtx.pl.id, patch)}
               onRemove={() => removePlacement(placementCtx.sec.id, placementCtx.fx.id, placementCtx.pl.id)}
+              onMoveToUnplaced={() => moveToUnplaced(placementCtx.sec.id, placementCtx.fx.id, placementCtx.pl.id)}
               onClose={() => setSelectedPlacement(null)}
             />
           ) : fixtureCtx ? (
             <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <h4 className="font-bold text-sm text-slate-800">Fixture Position</h4>
-                <button onClick={() => setSelectedFixtureId(null)} className="text-slate-400 hover:text-slate-600"><X size={15} /></button>
+                <div className="flex items-center gap-2">
+                  <button onClick={() => deleteFixture(fixtureCtx.section.id, fixtureCtx.fx.id)} className="text-slate-400 hover:text-red-600" title="Remove this fixture" aria-label="Remove this fixture" data-testid="remove-fixture-top"><Trash2 size={15} /></button>
+                  <button onClick={() => setSelectedFixtureId(null)} className="text-slate-400 hover:text-slate-600" title="Close" aria-label="Close"><X size={15} /></button>
+                </div>
               </div>
               {fixtureCtx.fx.mountedOnId && (
                 <div className="flex items-center justify-between gap-2 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-2 text-xs text-amber-700">
@@ -13693,7 +13841,7 @@ const growthA = (g) => (g === null || g === undefined ? "—" : `${g >= 0 ? "+" 
 const pctA = (x) => (x === null || x === undefined ? "—" : `${(x * 100).toFixed(1)}%`);
 const growthCls = (g) => (g === null || g === undefined ? "text-slate-400" : g >= 0.02 ? "text-emerald-600" : g <= -0.02 ? "text-red-600" : "text-slate-500");
 
-const NEW_ITEM_HEADERS = ["Product Name", "UPC", "Category", "Width (in)", "Height (in)", "Depth (in)", "Retail Price", "Unit Cost", "Weekly Units per Store (forecast)", "Similar Item UPC(s)", "Similar Item Sales %", "Launch Date"];
+const NEW_ITEM_HEADERS = ["Product Name", "UPC", "Category", "Height (in)", "Width (in)", "Depth (in)", "Retail Price", "Unit Cost", "Weekly Units per Store (forecast)", "Similar Item UPC(s)", "Similar Item Sales %", "Launch Date"];
 
 function downloadNewItemTemplate(schema, format) {
   const attrCols = (schema || []).map((f) => f.label).filter((l) => !["upc", "category"].includes(l.trim().toLowerCase()));
@@ -13707,7 +13855,7 @@ function downloadNewItemTemplate(schema, format) {
     ["Product Name", "Required."],
     ["UPC", "Used to recognise the item later (and to match its Performance data once it sells)."],
     ["Category", "The category it belongs in, as named on your planograms (e.g. Cereal)."],
-    ["Width / Height / Depth (in)", "Needed to check it fits on a shelf. Items without a size are listed but not placed."],
+    ["Height / Width / Depth (in)", "Needed to check it fits on a shelf. Items without a size are listed but not placed."],
     ["Retail Price / Unit Cost", "Used to value the forecast. Optional if you name a similar item (its price and cost are used)."],
     ["Weekly Units per Store (forecast)", "Expected units per store per week. Leave blank to use a similar item instead."],
     ["Similar Item UPC(s)", "UPC (or exact name) of one or more existing items that should sell like this one; separate several with a comma."],
@@ -14137,8 +14285,8 @@ function NewItemEditor({ item, products, productSchema, categories, onSave, onCa
         </Field>
       </div>
       <div className="grid grid-cols-2 sm:grid-cols-6 gap-3">
-        <Field label="Width (in)"><input type="number" step="0.01" className={inputCls} value={dims.w} onChange={(e) => setDims({ ...dims, w: e.target.value })} /></Field>
         <Field label="Height (in)"><input type="number" step="0.01" className={inputCls} value={dims.h} onChange={(e) => setDims({ ...dims, h: e.target.value })} /></Field>
+        <Field label="Width (in)"><input type="number" step="0.01" className={inputCls} value={dims.w} onChange={(e) => setDims({ ...dims, w: e.target.value })} /></Field>
         <Field label="Depth (in)"><input type="number" step="0.01" className={inputCls} value={dims.d} onChange={(e) => setDims({ ...dims, d: e.target.value })} /></Field>
         <Field label="Retail price"><input type="number" step="0.01" className={inputCls} value={price} onChange={(e) => setPrice(e.target.value)} /></Field>
         <Field label="Unit cost"><input type="number" step="0.01" className={inputCls} value={cost} onChange={(e) => setCost(e.target.value)} /></Field>
@@ -14290,7 +14438,7 @@ function NewItemsView({ ctx, products, productSchema, categories, primaryKeyFiel
                   <div className="bg-white border border-slate-200 rounded-lg px-4 py-2.5 flex items-center gap-3 flex-wrap">
                     <div className="flex-1 min-w-[200px]">
                       <div className="text-sm font-semibold text-slate-800 flex items-center gap-2">{it.name}{it.pendingApproval && <span className="text-[9px] font-bold uppercase tracking-wide bg-amber-100 text-amber-700 border border-amber-300 rounded px-1 py-0.5">Pending</span>}</div>
-                      <div className="text-xs text-slate-400">{n.category || "No category"}{it.sku ? ` · ${it.sku}` : ""}{n.dimsMissing ? "" : ` · ${it.dims.w}×${it.dims.h}×${it.dims.d} in`}{n.launchDate ? ` · launches ${n.launchDate}` : ""}</div>
+                      <div className="text-xs text-slate-400">{n.category || "No category"}{it.sku ? ` · ${it.sku}` : ""}{n.dimsMissing ? "" : ` · ${it.dims.h}×${it.dims.w}×${it.dims.d} in`}{n.launchDate ? ` · launches ${n.launchDate}` : ""}</div>
                     </div>
                     <div className="text-xs text-slate-600 min-w-[200px]">
                       {fc.unitsPerStoreWeek !== null
@@ -14896,7 +15044,7 @@ function PlanDetail({ plan, seq, onOpenPlan, events = [], onApplyEvent, planogra
               <div key={r.proposalId || r.planogramId} className="flex flex-wrap items-center gap-x-3 text-sm">
                 <span className="font-medium text-slate-800">{planogramById[r.planogramId]?.name || r.planogramId}</span>
                 <span className="text-xs text-slate-500">{r.result.movement.items} items, {r.result.movement.moved} change shelf ({r.result.movement.pctMoved}%){r.result.major.sectionsAdded ? `, +${r.result.major.sectionsAdded} section${r.result.major.sectionsAdded === 1 ? "" : "s"}` : ""}</span>
-                {(r.result.skipped || []).length > 0 && <span className="text-xs text-red-600 font-semibold">{r.result.skipped.length} would drop off</span>}
+                {(r.result.skipped || []).length > 0 && <span className="text-xs text-red-600 font-semibold">{r.result.skipped.length} did not fit (go to Unplaced)</span>}
                 {r.proposalId && onOpenProposal && <button className="text-xs text-amber-700 font-semibold hover:underline ml-auto" onClick={() => onOpenProposal(r.proposalId)}>Review</button>}
               </div>
             ))}
@@ -16678,7 +16826,7 @@ function AppContent({ session }) {
               <h3 className="text-sm font-semibold text-slate-800 mb-1 flex items-center gap-1.5"><ImageIcon size={15} className="text-amber-500" /> Planograms from Photos</h3>
               <p className="text-xs text-slate-500 mb-3">Size of the <span className="font-semibold">?</span> box that stands in for an item that couldn't be matched to the Product Library (inches).</p>
               <div className="flex items-center gap-3 text-xs text-slate-600">
-                {[["w", "Width"], ["h", "Height"], ["d", "Depth"]].map(([k, l]) => (
+                {[["h", "Height"], ["w", "Width"], ["d", "Depth"]].map(([k, l]) => (
                   <label key={k} className="flex items-center gap-1.5">{l}<input type="number" min="1" step="0.5" className={inputCls + " w-20 py-1"} value={photoPlanogramSettings.placeholderDims[k]} onChange={(e) => updatePhotoPlanogramSettings({ placeholderDims: { ...photoPlanogramSettings.placeholderDims, [k]: Math.max(0.5, Number(e.target.value) || 1) } })} /></label>
                 ))}
               </div>

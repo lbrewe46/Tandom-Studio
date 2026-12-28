@@ -14,7 +14,7 @@
 // it in one transaction.
 
 import { json, preflightOrWrongMethod, authenticate } from "./http.js";
-import { applyResetDraftChanges, makePlanogramVersion } from "./app-core.js";
+import { applyResetDraftChanges, makePlanogramVersion, unplacedFromDraft } from "./app-core.js";
 import { fingerprint, appliedPlanogramId } from "./proposal-core.js";
 
 export const TARGET_TYPE = "planogram_version";
@@ -99,6 +99,8 @@ export async function handleApplyProposal(req, db) {
     const newPlanogram = {
       ...makePlanogramVersion({ ...source, sections: modifiedSections }, family, appliedPlanogramId(proposalId)),
       resetDraft: undefined, // never inherit a pending review from the version it was drafted from
+      // the new version starts with an empty Unplaced list; only what this draft itself could not place goes on it
+      unplaced: unplacedFromDraft(changes, proposal.proposed_change.skipped, modifiedSections, { actor: "Reset agent", proposalId }),
       aiDraft: { proposalId, sourceId: source.id, score: proposal.score ?? null },
     };
 

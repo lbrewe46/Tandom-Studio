@@ -1168,6 +1168,20 @@ test("this store against stores of the same format: share of sales by category, 
 
 console.log(`\n${passed} passed`);
 
+console.log("unplaced products");
+test("a planogram's unplaced list changes no sales or space figure, and a new version starts without it", async () => {
+  const { spaceReport } = fp;
+  const p = an(); const all = fp.gondolaRuns(p).flatMap((g) => g.sections.map((_, i) => ({ gondolaId: g.id, idx: i })));
+  const withList = pgs.map((g) => (g.id === "pgC" ? { ...g, unplaced: [{ id: "u1", productId: "penne", source: "removed", reason: "Removed by planner" }, { id: "u2", productId: "dead", source: "assortment" }] } : g));
+  const a0 = analyzeSelection(p, { planograms: pgs, perf, productNames: names, refs: all }), a1 = analyzeSelection(p, { planograms: withList, perf, productNames: names, refs: all });
+  assert.deepEqual(a1.totals, a0.totals); assert.equal(a1.planSales, a0.planSales); assert.deepEqual(a1.placements.map((x) => [x.name, x.sales, x.feet]), a0.placements.map((x) => [x.name, x.sales, x.feet]));
+  assert.deepEqual(spaceReport(p, a1).rows.map((r) => [r.name, r.feet, r.sales, r.index]), spaceReport(p, a0).rows.map((r) => [r.name, r.feet, r.sales, r.index]));
+  const core = await import("../supabase/functions/_shared/app-core.js");
+  const src = { id: "pogA", name: "Cereal 8ft", category: "Cereal", sections: [{ id: "s1", name: "Sec 1", width: 48, fixtures: [] }], unplaced: withList[0].unplaced, status: "live", dims: { w: 48, h: 84, d: 20 } };
+  const v2 = core.makePlanogramVersion(src, [src], "pogB");
+  assert.deepEqual(v2.unplaced, []); assert.equal(v2.sections.length, 1); assert.equal(src.unplaced.length, 2);
+});
+
 console.log("planogram change dates");
 test("only weeks since a planogram went in count, and a block that is too new is flagged instead of judged", () => {
   const { spaceReport, settledWeeks } = fp;
