@@ -4964,7 +4964,9 @@ function parsePSACsv(text) {
       }
       field += c; i++; continue;
     }
-    if (c === '"') { inQuotes = true; i++; continue; }
+    // a quote opens a quoted field only at the very start of a field; inside an unquoted field it is just a character (an inch mark, as in 6" GRAPHIC).
+    // Treating it as an opener swallowed every row up to the next quote, so whole fixtures and their products went missing.
+    if (c === '"' && field === "") { inQuotes = true; i++; continue; }
     if (c === ",") { row.push(field); field = ""; i++; continue; }
     if (c === "\r") { i++; continue; }
     if (c === "\n") { row.push(field); rows.push(row); row = []; field = ""; i++; continue; }
@@ -5342,12 +5344,23 @@ function mapProSpaceImport(parsed, { existingProducts, existingFixtures, product
         return;
       }
 
+      // ProSpace writes positions in the order they were added, not left to right (this file lists x=9.25 before x=3.33 on one rail), and the
+      // shelf lays products out in list order, so put them in order along the shelf first. The sort is stable, so items at the same x keep their order.
+      if (!isPegboard) allPlacements.sort((a, b) => a.absX - b.absX);
+
       if (!split) {
         const fixtureId = resolveFixtureId(fx.type, { w: fx.width, h: fx.height, d: fx.depth });
         fixturesBySegment[overlapping[0].idx].push({
           id: uid("fxi"), fixtureId,
           notchY: Math.max(0, tidy2(fx.y)),
-          xOffset: Math.max(0, tidy2(fx.relativeX)),
+          // measured from the left edge of the section it ended up in (not the one its left edge was first found in: a shelf that starts a
+          // hair before a seam, e.g. x=11.88 on a 12in section, belongs to the next section and sits at its left edge)
+          xOffset: (() => {
+            const seg = segRanges[overlapping[0].idx];
+            const rel = Math.max(0, tidy2(fx.absoluteX - seg.startIn));
+            // a section-wide fixture that starts a few hundredths past the seam (x=12.06 for a section at 12) is the seam rounding, not a real offset
+            return rel < 0.25 && fx.width > (seg.endIn - seg.startIn) - 0.5 ? 0 : rel;
+          })(),
           alignment: "left",
           ...(fx.merchHeight > 0 ? { merchHeightIn: fx.merchHeight } : {}),
           placements: allPlacements.map((p) => p.placement),
