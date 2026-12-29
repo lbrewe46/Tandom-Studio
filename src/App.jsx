@@ -5234,6 +5234,7 @@ function mapProSpaceImport(parsed, { existingProducts, existingFixtures, product
 
   let placementCount = 0;
   let skippedPlacements = 0;
+  let skippedLabelHolders = 0;
   let sideCapPositions = 0; // positions with X (beside) or Z (behind) caps, which aren't imported
   let merchHeightFixes = 0; // shelves whose source stacks run past the space above them
   const planogramDrafts = parsed.planograms.map((pg) => {
@@ -5256,6 +5257,9 @@ function mapProSpaceImport(parsed, { existingProducts, existingFixtures, product
     const segBackboardStyle = pg.segments.map(() => null);
 
     pg.fixtures.forEach((fx) => {
+      // small empty tall "shelves" (about 3in wide, 4in+ high, nothing on them) are label / sign
+      // holders sitting behind hook-rail items — they only cover the merchandise, so they're left out
+      if (fx.type === "Shelf" && (fx.positions || []).length === 0 && fx.width <= 4 && fx.height >= 4) { skippedLabelHolders++; return; }
       const isPegboard = fx.type === "Pegboard";
       const fxStart = fx.absoluteX;
       const fxEnd = fx.absoluteX + fx.width;
@@ -5444,6 +5448,7 @@ function mapProSpaceImport(parsed, { existingProducts, existingFixtures, product
   });
 
   if (parsed.planograms.length === 0) warnings.push("No Planogram objects were found in this file.");
+  if (skippedLabelHolders > 0) warnings.push(`${skippedLabelHolders} small empty label-holder fixture${skippedLabelHolders === 1 ? "" : "s"} (about 3in wide, nothing on ${skippedLabelHolders === 1 ? "it" : "them"}) ${skippedLabelHolders === 1 ? "was" : "were"} left out so they don't cover the hanging products.`);
   if (merchHeightFixes > 0) warnings.push(`${merchHeightFixes} top shel${merchHeightFixes === 1 ? "f" : "ves"} carried stacks taller than the bay in the source file (ProSpace allows that), so ${merchHeightFixes === 1 ? "its" : "their"} merchandise height was set to the tallest stack.`);
   if (sideCapPositions > 0) warnings.push(`${sideCapPositions} position${sideCapPositions === 1 ? "" : "s"} had caps beside or behind the stack (X / Z caps), which aren't imported yet; caps on top are.`);
 
@@ -5977,6 +5982,7 @@ function computePlanogramWarnings(planogram, fixtures, products, productMap) {
     if (def?.type === "Pegboard") return;
     const boxes = joined[fx.id] || layoutFixtureBoxes(fx, def, prods).boxes;
     if (boxes.some((b) => b.overflow)) w.overCapacity++;
+    if (def?.type === "Hook Rail") return; // items hang from a rail: the shelf height and depth limits don't apply
     const clearance = getShelfClearanceIn(planogram, sec, fx, fixtures);
     (fx.placements || []).forEach((pl) => {
       const prod = byId.get(pl.productId);
@@ -7399,7 +7405,7 @@ const isLassoGesture = (e) => lassoModeOn || e.ctrlKey || e.metaKey || e.shiftKe
 // Which part of the selected placement is selected: the base stack, or the cap on top of it (a separate product when capped with another item).
 const SelectedPartContext = React.createContext(null);
 
-function ProductBox({ box, scale, selected, groupSelected, onSelect, metrics, schema, overlaySettings, onDragStartPlacement, onDragEndPlacement, dragging, readOnly, capacityWarningsEnabled, hideImages, highlightField, zoomLevel, pegYIn, stackProblem }) {
+function ProductBox({ box, scale, selected, groupSelected, onSelect, metrics, schema, overlaySettings, onDragStartPlacement, onDragEndPlacement, dragging, readOnly, capacityWarningsEnabled, hideImages, highlightField, zoomLevel, pegYIn, stackProblem, hang }) {
   const { placement, product, xIn, wIn, overflow, effectiveDims, stack } = box;
   const linkedProductId = React.useContext(LinkedProductContext);
   const dosTargetFor = React.useContext(DosTargetContext);
@@ -7529,8 +7535,8 @@ function ProductBox({ box, scale, selected, groupSelected, onSelect, metrics, sc
   return (
     <div
       data-placement-id={placement.id}
-      className={`absolute ${hasPeg ? "" : "bottom-0"} ${selected ? "z-10" : ""}`}
-      style={{ left: xIn * scale, width: footprintWpx, height: stackHpx, bottom: hasPeg ? pegBottomPx : undefined, pointerEvents: "none", ...(linked && !selected ? { boxShadow: "0 0 0 2px #38bdf8", zIndex: 5 } : {}) }}
+      className={`absolute ${hasPeg || hang ? "" : "bottom-0"} ${selected ? "z-10" : ""}`}
+      style={{ left: xIn * scale, width: footprintWpx, height: stackHpx, bottom: hasPeg ? pegBottomPx : hang ? -(stackHpx + hang) : undefined, pointerEvents: "none", ...(linked && !selected ? { boxShadow: "0 0 0 2px #38bdf8", zIndex: 5 } : {}) }}
     >
       {Array.from({ length: highCount }, (_, layer) => renderUnit(layer))}
       {overlayVisible && (
@@ -7589,6 +7595,7 @@ function FixtureBar({
   const boxes = joinedBoxes || layoutFixtureBoxes(fx, fixtureDef, products).boxes;
   const widthIn = fixtureDef ? fixtureDef.dims.w : 24;
   const heightIn = fixtureDef ? fixtureDef.dims.h : 2;
+  const isHookRail = fixtureDef?.type === "Hook Rail"; // items hang from it, so shelf height and depth limits don't apply to them
 
   const [dragging, setDragging] = useState(false);
   const [dropHover, setDropHover] = useState(false);
@@ -7877,7 +7884,8 @@ function FixtureBar({
             hideImages={hideImages}
             highlightField={highlightField}
             zoomLevel={zoomLevel}
-            stackProblem={getStackHeightProblem(box.product, box.placement, products, clearanceIn) || getStackDepthProblem(box.product, box.placement, products, fixtureDef?.dims?.d)}
+            stackProblem={isHookRail ? null : getStackHeightProblem(box.product, box.placement, products, clearanceIn) || getStackDepthProblem(box.product, box.placement, products, fixtureDef?.dims?.d)}
+            hang={isHookRail ? Math.max(heightIn * scale, 3) : 0} // items hang below the rail's underside
           />
         ))}
       </div>
@@ -11568,8 +11576,8 @@ function PlanogramEditor({ primaryKeyField, imageRepo, upcLookup, onUpdateProduc
               isPegboard={fixtures.find((f) => f.id === placementCtx.fx.fixtureId)?.type === "Pegboard"}
               pegboardHeightIn={fixtures.find((f) => f.id === placementCtx.fx.fixtureId)?.dims?.h}
               products={products}
-              clearanceIn={getShelfClearanceIn(planogram, placementCtx.sec, placementCtx.fx, fixtures)}
-              shelfDepthIn={fixtures.find((f) => f.id === placementCtx.fx.fixtureId)?.dims?.d}
+              clearanceIn={fixtures.find((f) => f.id === placementCtx.fx.fixtureId)?.type === "Hook Rail" ? Infinity : getShelfClearanceIn(planogram, placementCtx.sec, placementCtx.fx, fixtures)}
+              shelfDepthIn={fixtures.find((f) => f.id === placementCtx.fx.fixtureId)?.type === "Hook Rail" ? undefined : fixtures.find((f) => f.id === placementCtx.fx.fixtureId)?.dims?.d}
               dosTargetDays={getDosTargetDays(planogram.category || "", dosTargets, placementCtx.product)}
               onChange={(patch) => updatePlacement(placementCtx.sec.id, placementCtx.fx.id, placementCtx.pl.id, patch)}
               onRemove={() => removePlacement(placementCtx.sec.id, placementCtx.fx.id, placementCtx.pl.id)}
