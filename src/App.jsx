@@ -4524,6 +4524,8 @@ const HELP_SECTIONS = [
       { type: "p", text: "A planogram is organized into **sections**, each holding a vertical stack of **fixtures** — Shelf, Pegboard, Hook Rail, Basket, or Divider Bar — snapped to 1-inch notches. Drag a fixture from the library into a section to add it, and drag it up or down to reslot it to a new notch position. A fixture that is deeper than the planogram can't be added: the Add Fixture box says the shelf selected will not fit in the planogram dimensions and disables Add until you pick a shallower fixture or increase the planogram's depth. To delete a selected fixture or product, use the **trash can** at the top of the right-hand panel (the Remove button at the bottom does the same)." },
       { type: "p", text: "**Stacking.** In the product panel, Facings has **Wide**, **High** and **Deep**. Tick **Stack automatically to the available height** and High follows the room under the shelf above. To keep one product lower than the shelf allows, set **Max high** under it (for example 2): that product stops at 2 high while the others on the shelf still stack to the available height. \"No limit\" means the shelf height alone decides. Auto-stacked products re-fit as you drag a shelf, so you see the stacks grow and shrink before you let go. The **Auto-stack this shelf** button turns auto-stacking on for every product on the shelf and keeps each product's own Max high." },
       { type: "p", text: "**Facing Alignment** (Left, Spread, Right) is set per shelf in the Fixture panel. Shelves that are **joined** lay their products out as one continuous run, so the alignment applies across the whole joined width: Spread distributes the products evenly over all the joined shelves together, and Right pushes them to the far end of the last shelf. Choosing an alignment on one joined shelf sets it for every shelf in the join." },
+      { type: "p", text: "**Product Overlay defaults.** The overlay (revenue, margin and so on shown on the facings) is set per planogram. In the overlay panel, Defaults are kept **by Category**. **Save as default for [Category]** makes the current setup the starting point for every planogram in that Category that has none of its own, including new ones; **Save as default for all categories** does the same for planograms in any other Category. **Apply to all [Category] planograms** and **Apply to all planograms** copy the current setup onto them, after you confirm. With several facings of one product, the overlay shows once, across all of them." },
+      { type: "p", text: "**Joined shelves move together.** Drag one shelf of a joined run up or down and the shelves joined to it (in the neighboring sections) move by the same amount, so the run stays level, and auto-stacked products on all of them re-fit to the new headroom while you drag. A product that starts on one joined shelf and runs onto the next is not an overhang; the \"in left\" / \"in overhang\" badge counts the room on each shelf of the run, and warns only if the whole run is too full." },
       { type: "p", text: "**Unplaced products.** A product that was on the planogram but didn't make the final cut can be kept in the planogram's **Unplaced** list instead of vanishing. Select the product on the shelf and choose **Move to unplaced** (the Remove button deletes it for good). Open the **Unplaced** tab in the Product Library panel to see the list with the date and reason, drag an item onto a shelf to place it (it leaves the list), or click the X to drop it from the list. Unplaced products use no space and count in no sales, space or performance figures. When you create a new version, only the products on the shelves carry forward; the new version starts with an empty Unplaced list, and the old version keeps its own. When an AI draft (a major reset, or an assortment draft) is approved, the items it could not fit, and any it removed to make room, go on the new version's Unplaced list automatically with the reason. Drafts only write to the list; they never read an older version's list. A **# Unplaced** column is available in the Planograms list (turn it on in the column picker)." },
       { type: "p", text: "**Starting a planogram.** On the New Planogram form, enter the **Number of Sections** and **Section Width** (48 in is a standard 4 ft section), plus the **Height**, **Depth** and **Base**. Tandom builds the sections for you, and the gondola is as wide as its sections: 2 sections of 48 in make a 96 in gondola. The form shows the width it will build. You can add more with **Add Section** (the dashed button after the last section, or in the Planogram Attributes tab), and rename, resize, reorder or delete any section afterwards." },
       { type: "p", text: "Products come from the Product Library and are placed by dragging them onto a fixture. On a shelf, products pack left to right; on a pegboard, drop a product onto an open peg position." },
@@ -4971,6 +4973,8 @@ function parsePSACsv(text) {
 
 const PSA_CM_PER_IN = 2.54;
 function psaNum(v) { const n = Number(v); return Number.isFinite(n) ? n : 0; }
+// ProSpace sizes and positions keep their decimals, trimmed to 2 places (removes converter noise such as 1.4999999)
+const tidy2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 function psaConv(v, metric) { const n = psaNum(v); return metric ? n / PSA_CM_PER_IN : n; }
 // field-order idx (0-based, per ProSpace_Fields.txt) -> csv column = idx + 1 (col 0 is the tag)
 function psaField(row, idx) { return row[idx + 1]; }
@@ -5195,14 +5199,17 @@ function mapProSpaceImport(parsed, { existingProducts, existingFixtures, product
   const fixtureIdByShape = {};
   const newFixtures = [];
   let matchedFixtureCount = 0;
-  const resolveFixtureId = (type, dims) => {
+  // Sizes keep their decimals (1.5 stays 1.5); only converter noise like 1.4999999 from a metric file is trimmed, to 2 places.
+  const tidy = tidy2;
+  const resolveFixtureId = (type, rawDims) => {
+    const dims = { w: tidy(rawDims.w), h: tidy(rawDims.h), d: tidy(rawDims.d) };
     const key = fixtureShapeKey(type, dims);
     if (fixtureIdByShape[key]) return fixtureIdByShape[key];
     const existing = (existingFixtures || []).find((f) => f.type === type && psaDimsClose(f.dims, dims, 0.35));
     if (existing) { fixtureIdByShape[key] = existing.id; matchedFixtureCount++; return existing.id; }
     const draft = {
       id: uid("fix"),
-      name: `${type} ${dims.h.toFixed(0)}×${dims.w.toFixed(0)}×${dims.d.toFixed(0)}in (ProSpace)`,
+      name: `${type} ${dims.h}×${dims.w}×${dims.d}in (ProSpace)`,
       type,
       dims,
       attributes: {},
@@ -5336,8 +5343,8 @@ function mapProSpaceImport(parsed, { existingProducts, existingFixtures, product
         const fixtureId = resolveFixtureId(fx.type, { w: fx.width, h: fx.height, d: fx.depth });
         fixturesBySegment[overlapping[0].idx].push({
           id: uid("fxi"), fixtureId,
-          notchY: Math.max(0, Math.round(fx.y)),
-          xOffset: Math.max(0, Math.round(fx.relativeX)),
+          notchY: Math.max(0, tidy2(fx.y)),
+          xOffset: Math.max(0, tidy2(fx.relativeX)),
           alignment: "left",
           ...(fx.merchHeight > 0 ? { merchHeightIn: fx.merchHeight } : {}),
           placements: allPlacements.map((p) => p.placement),
@@ -5363,7 +5370,7 @@ function mapProSpaceImport(parsed, { existingProducts, existingFixtures, product
           .map((p) => p.placement);
         fixturesBySegment[o.idx].push({
           id: uid("fxi"), fixtureId: memberFixtureId,
-          notchY: Math.max(0, Math.round(fx.y)),
+          notchY: Math.max(0, tidy2(fx.y)),
           xOffset: 0,
           alignment: "left",
           groupId,
@@ -5376,7 +5383,7 @@ function mapProSpaceImport(parsed, { existingProducts, existingFixtures, product
     const sections = pg.segments.map((seg, segIdx) => ({
       id: uid("sec"),
       name: seg.name,
-      width: Math.round(seg.width) || 1,
+      width: tidy2(seg.width) || 1,
       fixtures: fixturesBySegment[segIdx],
       ...(segBackboardStyle[segIdx] ? { backboardStyle: segBackboardStyle[segIdx] } : {}),
     }));
@@ -5386,7 +5393,7 @@ function mapProSpaceImport(parsed, { existingProducts, existingFixtures, product
     {
       const defs = [...(existingFixtures || []), ...newFixtures];
       const prods = Object.values(productById);
-      const draftPog = { dims: { h: Math.round(pg.dims.h) || 84 }, base: 0, sections };
+      const draftPog = { dims: { h: tidy2(pg.dims.h) || 84 }, base: 0, sections };
       sections.forEach((sec) => sec.fixtures.forEach((fxi) => {
         if (defs.find((d) => d.id === fxi.fixtureId)?.type === "Pegboard") return;
         const clearance = getShelfClearanceIn(draftPog, sec, fxi, defs);
@@ -5409,7 +5416,7 @@ function mapProSpaceImport(parsed, { existingProducts, existingFixtures, product
       name: pg.name,
       category: "",
       eventDate: "",
-      dims: { w: Math.round(pg.dims.w) || 48, h: Math.round(pg.dims.h) || 84, d: Math.round(pg.dims.d) || 20 },
+      dims: { w: tidy2(pg.dims.w) || 48, h: tidy2(pg.dims.h) || 84, d: tidy2(pg.dims.d) || 20 },
       base: 0,
       sections,
       storeIds: [],
@@ -6681,6 +6688,17 @@ function describeStack(product, placement, products) {
   return text;
 }
 
+// Gives each product's first facing the width of ALL its facings (spanWIn), so its overlay (revenue, etc.) can spread across them.
+function addFacingSpans(boxes) {
+  for (let i = 0; i < boxes.length; i++) {
+    if ((boxes[i].facing || 0) !== 0) continue;
+    let j = i;
+    while (j + 1 < boxes.length && boxes[j + 1].placement.id === boxes[i].placement.id && (boxes[j + 1].facing || 0) === (boxes[j].facing || 0) + 1) j++;
+    boxes[i].spanWIn = boxes[j].xIn + boxes[j].wIn - boxes[i].xIn;
+  }
+  return boxes;
+}
+
 function layoutFixtureBoxes(fixtureInst, fixtureDef, products) {
   const widthIn = fixtureDef ? fixtureDef.dims.w : 24;
   const alignment = fixtureInst.alignment || "left"; // "left" | "right" | "spread"
@@ -6701,7 +6719,7 @@ function layoutFixtureBoxes(fixtureInst, fixtureDef, products) {
     const w = nominalW * squeeze;
     const overhangIn = prod.overhangIn || 0;
     const stack = getStackDims(prod, pl, products);
-    for (let i = 0; i < (pl.facings || 1); i++) items.push({ placement: pl, product: prod, wIn: w, overhangIn, effectiveDims, stack });
+    for (let i = 0; i < (pl.facings || 1); i++) items.push({ placement: pl, product: prod, wIn: w, overhangIn, effectiveDims, stack, facing: i });
   });
 
   const totalContentWidth = items.reduce((s, it) => s + it.wIn, 0);
@@ -6711,25 +6729,26 @@ function layoutFixtureBoxes(fixtureInst, fixtureDef, products) {
   if (alignment === "right") {
     let cursor = Math.max(0, widthIn - totalContentWidth);
     items.forEach((it) => {
-      boxes.push({ placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: isOverflow(cursor, it), effectiveDims: it.effectiveDims, stack: it.stack });
+      boxes.push({ placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: isOverflow(cursor, it), effectiveDims: it.effectiveDims, stack: it.stack, facing: it.facing });
       cursor += it.wIn;
     });
   } else if (alignment === "spread" && items.length > 1 && totalContentWidth < widthIn) {
     const gap = (widthIn - totalContentWidth) / (items.length - 1);
     let cursor = 0;
     items.forEach((it) => {
-      boxes.push({ placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: isOverflow(cursor, it), effectiveDims: it.effectiveDims, stack: it.stack });
+      boxes.push({ placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: isOverflow(cursor, it), effectiveDims: it.effectiveDims, stack: it.stack, facing: it.facing });
       cursor += it.wIn + gap;
     });
   } else {
     // left (default), and also the fallback when "spread" has nothing to spread (0-1 items, or content already overflows)
     let cursor = 0;
     items.forEach((it) => {
-      boxes.push({ placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: isOverflow(cursor, it), effectiveDims: it.effectiveDims, stack: it.stack });
+      boxes.push({ placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: isOverflow(cursor, it), effectiveDims: it.effectiveDims, stack: it.stack, facing: it.facing });
       cursor += it.wIn;
     });
   }
 
+  addFacingSpans(boxes);
   return { boxes, totalWidth: totalContentWidth, widthIn };
 }
 
@@ -7182,6 +7201,25 @@ function findJoinCandidates(planogram, sectionIndex, fx) {
   return candidates;
 }
 
+// Moves a shelf to a new notch. A shelf joined to others (same groupId, usually one per section) moves WITH them by the same amount,
+// each kept inside its own range, so a joined run stays level. Returns the new sections (auto-stacks are re-fitted by the caller).
+function applyShelfMove(planogram, fixtureDefs, fxId, notchY) {
+  let moved = null;
+  planogram.sections.forEach((sec) => sec.fixtures.forEach((f) => { if (f.id === fxId) moved = f; }));
+  if (!moved) return planogram.sections;
+  const delta = notchY - (moved.notchY || 0);
+  return planogram.sections.map((sec) => ({
+    ...sec,
+    fixtures: sec.fixtures.map((f) => {
+      if (f.id === fxId) return { ...f, notchY };
+      if (!moved.groupId || f.groupId !== moved.groupId || !delta) return f;
+      const def = (fixtureDefs || []).find((d) => d.id === f.fixtureId);
+      const maxNotchY = Math.max(0, planogram.dims.h - planogram.base - (def ? def.dims.h : 2));
+      return { ...f, notchY: clamp((f.notchY || 0) + delta, 0, maxNotchY) };
+    }),
+  }));
+}
+
 // for every join group (2+ fixtures sharing a groupId), lays out all of their placements as one
 // continuous left-to-right run across their combined width, then splits the result back into
 // per-fixture box lists (with locally-relative x positions) so each FixtureBar can render its
@@ -7216,7 +7254,7 @@ function computeJoinedGroupLayouts(planogram, fixtures, products) {
         const w = nominalW * squeeze;
         const overhangIn = prod.overhangIn || 0;
         const stack = getStackDims(prod, pl, products);
-        for (let i = 0; i < (pl.facings || 1); i++) items.push({ placement: pl, product: prod, wIn: w, overhangIn, effectiveDims, stack });
+        for (let i = 0; i < (pl.facings || 1); i++) items.push({ placement: pl, product: prod, wIn: w, overhangIn, effectiveDims, stack, facing: i });
       });
     });
 
@@ -7231,11 +7269,12 @@ function computeJoinedGroupLayouts(planogram, fixtures, products) {
     const globalBoxes = items.map((it) => {
       // only the group's very last facing's own overhang tolerance matters here, since that's
       // the one actually sitting at the combined run's far edge
-      const box = { placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: cursor + it.wIn > totalWidth + it.overhangIn, effectiveDims: it.effectiveDims, stack: it.stack };
+      const box = { placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: cursor + it.wIn > totalWidth + it.overhangIn, effectiveDims: it.effectiveDims, stack: it.stack, facing: it.facing };
       cursor += it.wIn + gap;
       return box;
     });
 
+    addFacingSpans(globalBoxes);
     let memberStart = 0;
     members.forEach((m, idx) => {
       const memberEnd = memberStart + m.widthIn;
@@ -7243,9 +7282,13 @@ function computeJoinedGroupLayouts(planogram, fixtures, products) {
       // the last member also catches anything beyond the group's combined width — otherwise
       // true overflow (more product than the whole joined run can hold) would silently vanish
       // instead of rendering (with the overflow flag) like it does on a normal single fixture
-      result[m.fx.id] = globalBoxes
+      const mine = globalBoxes
         .filter((b) => b.xIn >= memberStart && (isLastMember || b.xIn < memberEnd))
-        .map((b) => ({ ...b, xIn: b.xIn - memberStart }));
+        .map((b) => ({ ...b, xIn: b.xIn - memberStart, ...(b.spanWIn != null && !isLastMember ? { spanWIn: Math.min(b.spanWIn, memberEnd - b.xIn) } : {}) }));
+      // How much of THIS shelf's width is taken, counting a facing that starts on the shelf before and runs onto this one, and not
+      // counting one of this shelf's that runs on to the next. Product flowing across a join is not an overhang.
+      mine.usedIn = globalBoxes.reduce((sum, b) => sum + Math.max(0, Math.min(b.xIn + b.wIn, isLastMember ? Infinity : memberEnd) - Math.max(b.xIn, memberStart)), 0);
+      result[m.fx.id] = mine;
       memberStart = memberEnd;
     });
   });
@@ -7283,7 +7326,7 @@ function ProductBox({ box, scale, selected, groupSelected, onSelect, metrics, sc
   const showOverflowBorder = overflow && capacityWarningsEnabled !== false;
   // overlay/name text is otherwise a fixed tiny pixel size — scale it with zoom so zooming in
   // actually makes the financial/attribute details more legible, not just the boxes bigger
-  const overlayFontSize = clamp(6 * (zoomLevel || 1), 6, 22);
+  const overlayBaseFont = clamp(6 * (zoomLevel || 1), 6, 22); // the zoom-scaled size; the overlay text itself is then fitted down to the box (below)
   const nameFontSize = clamp(9 * (zoomLevel || 1), 9, 26);
 
   // attribute-based highlight — color derived from this product's value for the chosen field,
@@ -7316,6 +7359,23 @@ function ProductBox({ box, scale, selected, groupSelected, onSelect, metrics, sc
   // likely to actually fit. wrapText lets a line break onto a second line instead of truncating.
   const metricLineTexts = metricLines.map((m) => ({ text: settings.showLabels === false ? m.value : `${m.label}: ${m.value}`, tone: m.tone || "" }));
   const lineWrapCls = settings.wrapText ? "whitespace-normal break-words" : "truncate";
+  // Fit the overlay text to the box it sits on. A fixed, zoom-scaled size was far too large for a narrow product: it showed a few
+  // letters of one line. The text shrinks until its longest line fits the width and all lines fit the height (or, when text wraps, until
+  // the whole text fits the box's area). If even that would be unreadably small, the overlay is left off and the name shows, with the
+  // numbers still in the hover tip.
+  const shownOverlayLines = settings.layout === "compact"
+    ? [...detailLines.slice(0, 1), ...metricLineTexts.slice(0, 2).map((m) => m.text)]
+    : [...detailLines, ...metricLineTexts.map((m) => m.text)];
+  const longestLine = shownOverlayLines.reduce((m, l) => Math.max(m, String(l).length), 1);
+  const totalChars = shownOverlayLines.reduce((m, l) => m + String(l).length, 0) || 1;
+  const spanWpx = Math.max(footprintWpx, (box.spanWIn ?? wIn) * scale - 1);
+  const boxW = Math.max(1, spanWpx - 3), boxH = Math.max(1, naturalHpx - 2);
+  const fitByWidth = settings.wrapText ? Infinity : boxW / (longestLine * 0.58);
+  const fitByHeight = settings.wrapText ? Math.sqrt((boxW * boxH) / (totalChars * 0.58 * 1.25)) : boxH / (Math.max(1, shownOverlayLines.length) * 1.2);
+  const overlayFontSize = Math.min(overlayBaseFont, fitByWidth, fitByHeight);
+  // with several facings of one product, the overlay (revenue, etc.) shows on the first facing only
+  const laterFacing = (box.facing || 0) > 0;
+  const overlayVisible = hasOverlayContent && !laterFacing && overlayFontSize >= 4.5;
 
   const posCls = settings.position === "top" ? "top-0" : settings.position === "center" ? "top-1/2 -translate-y-1/2" : "bottom-0";
 
@@ -7335,7 +7395,7 @@ function ProductBox({ box, scale, selected, groupSelected, onSelect, metrics, sc
 
   // Shown when hovering a facing. It sits on the visible boxes (not the wrapper): squeezed or overlapping facings draw wider than
   // their slot, and a transparent wrapper from the next facing used to sit on top and swallow the click.
-  const hoverTitle = `${product.name} · ${placement.orientation} · ${rotation}°${highCount > 1 ? ` · ${highCount} high` : ""}${deepCount > 1 ? ` · ${deepCount} deep` : ""}${cap ? ` · capped ${cap.count}× ${cap.sameProduct ? "same product" : cap.product.name}` : ""}`;
+  const hoverTitle = `${product.name} · ${placement.orientation} · ${rotation}°${highCount > 1 ? ` · ${highCount} high` : ""}${deepCount > 1 ? ` · ${deepCount} deep` : ""}${cap ? ` · capped ${cap.count}× ${cap.sameProduct ? "same product" : cap.product.name}` : ""}${hasOverlayContent && !overlayVisible ? "\n" + [...detailLines, ...metricLineTexts.map((m) => m.text)].join("\n") : ""}`;
   const renderUnit = (layer) => (
     <div key={layer} className="absolute left-0" style={{ bottom: layer * footprintHpx, width: footprintWpx, height: footprintHpx }}>
       <div
@@ -7368,24 +7428,12 @@ function ProductBox({ box, scale, selected, groupSelected, onSelect, metrics, sc
       >
         {img ? (
           <img src={img} alt={product.name} className="absolute inset-0 w-full h-full object-cover" />
-        ) : !hasOverlayContent || layer > 0 ? (
+        ) : (!overlayVisible && !(laterFacing && hasOverlayContent)) || layer > 0 ? (
           <span className="block w-full leading-tight text-white font-semibold text-center px-0.5 whitespace-nowrap overflow-hidden text-ellipsis" style={{ fontSize: nameFontSize }}>
             {displayName}
           </span>
         ) : null}
 
-        {layer === 0 && hasOverlayContent && settings.layout === "compact" && (
-          <div className={`absolute ${posCls} left-0 max-w-full bg-black/70 text-white px-0.5 leading-tight overflow-hidden`} style={{ fontSize: overlayFontSize }}>
-            {detailLines.slice(0, 1).map((l, i) => <div key={"d" + i} className={`font-semibold ${lineWrapCls}`}>{l}</div>)}
-            {metricLineTexts.slice(0, 2).map((l, i) => <div key={"m" + i} className={`${lineWrapCls} ${l.tone}`}>{l.text}</div>)}
-          </div>
-        )}
-        {layer === 0 && hasOverlayContent && settings.layout === "detailed" && (
-          <div className={`absolute ${posCls} left-0 right-0 bg-black/75 text-white px-0.5 py-0.5 leading-tight overflow-hidden`} style={{ fontSize: overlayFontSize }}>
-            {detailLines.map((l, i) => <div key={"d" + i} className={`font-semibold ${lineWrapCls}`}>{l}</div>)}
-            {metricLineTexts.map((l, i) => <div key={"m" + i} className={`${lineWrapCls} ${l.tone}`}>{l.text}</div>)}
-          </div>
-        )}
       </div>
     </div>
   );
@@ -7397,6 +7445,22 @@ function ProductBox({ box, scale, selected, groupSelected, onSelect, metrics, sc
       style={{ left: xIn * scale, width: footprintWpx, height: stackHpx, bottom: hasPeg ? pegBottomPx : undefined, pointerEvents: "none", ...(linked && !selected ? { boxShadow: "0 0 0 2px #38bdf8", zIndex: 5 } : {}) }}
     >
       {Array.from({ length: highCount }, (_, layer) => renderUnit(layer))}
+      {overlayVisible && (
+        <div className="absolute left-0 bottom-0 overflow-hidden pointer-events-none" style={{ width: spanWpx, height: footprintHpx, zIndex: 6 }}>
+          {overlayVisible && settings.layout === "compact" && (
+            <div className={`absolute ${posCls} left-0 max-w-full bg-black/70 text-white px-0.5 leading-tight overflow-hidden`} style={{ fontSize: overlayFontSize }}>
+              {detailLines.slice(0, 1).map((l, i) => <div key={"d" + i} className={`font-semibold ${lineWrapCls}`}>{l}</div>)}
+              {metricLineTexts.slice(0, 2).map((l, i) => <div key={"m" + i} className={`${lineWrapCls} ${l.tone}`}>{l.text}</div>)}
+            </div>
+          )}
+          {overlayVisible && settings.layout === "detailed" && (
+            <div className={`absolute ${posCls} left-0 right-0 bg-black/75 text-white px-0.5 py-0.5 leading-tight overflow-hidden`} style={{ fontSize: overlayFontSize }}>
+              {detailLines.map((l, i) => <div key={"d" + i} className={`font-semibold ${lineWrapCls}`}>{l}</div>)}
+              {metricLineTexts.map((l, i) => <div key={"m" + i} className={`${lineWrapCls} ${l.tone}`}>{l.text}</div>)}
+            </div>
+          )}
+        </div>
+      )}
       {cap && Array.from({ length: cap.count }, (_, ci) => (
         <div
           key={"cap" + ci}
@@ -7412,7 +7476,7 @@ function ProductBox({ box, scale, selected, groupSelected, onSelect, metrics, sc
         </div>
       ))}
       {deepCount > 1 && settings.showDeep !== false && (
-        <span className="absolute right-0 top-0 z-20 pointer-events-none bg-slate-900/80 text-white font-mono leading-none px-0.5 rounded-bl" style={{ fontSize: overlayFontSize }}>{deepCount}D</span>
+        <span className="absolute right-0 top-0 z-20 pointer-events-none bg-slate-900/80 text-white font-mono leading-none px-0.5 rounded-bl" style={{ fontSize: overlayBaseFont }}>{deepCount}D</span>
       )}
       {stackProblem && (
         <div className="absolute inset-0 z-20 pointer-events-none border-2 border-dashed border-red-500" title={stackProblem} />
@@ -7614,7 +7678,7 @@ function FixtureBar({
   // overflow reports the group's real leftover room, with no special-casing needed.
   // Left un-clamped (can go negative) so it can represent "using allowed overhang" rather than
   // just flattening to 0 the moment a compressible product's footprint edge touches the boundary.
-  const usedWidthIn = boxes.reduce((s, b) => s + b.wIn, 0);
+  const usedWidthIn = joinedBoxes && Number.isFinite(joinedBoxes.usedIn) ? joinedBoxes.usedIn : boxes.reduce((s, b) => s + b.wIn, 0);
   const remainingIn = widthIn - usedWidthIn;
   const remainingTight = widthIn > 0 && remainingIn >= 0 && remainingIn / widthIn < 0.1;
   const showWarnings = capacityWarningsEnabled !== false; // default on
@@ -8068,20 +8132,13 @@ function PegboardPanel({
 }
 
 function SectionColumn({
-  section: sectionProp, index, total, planogram, fixtures, products, scale, readOnly, joinedLayouts, capacityWarningsEnabled, hideImages, highlightField, zoomLevel, active, onActivate,
+  section, index, total, planogram, fixtures, products, scale, readOnly, joinedLayouts, capacityWarningsEnabled, hideImages, highlightField, zoomLevel, active, onActivate,
   onDragFixture, onDragFixtureGroup, onDropProductOnFixture, onMountFixture, onMovePlacement, onMoveGroup, onMoveGroupToFixture,
   selectedFixtureId, onSelectFixture, selectedPlacementId, onSelectPlacement, onDeselectAll,
-  performance, cutoffISO, storeId, schema, overlaySettings, onGroupSelection, clearSignal,
+  performance, cutoffISO, storeId, schema, overlaySettings, onGroupSelection, clearSignal, onLiveDrag,
 }) {
-  // While a shelf is being dragged, show every shelf as it will look when dropped: the dragged shelf at its live position and the
-  // auto-stacked products on all shelves re-fitted to the new headroom, so stacks grow and shrink as you move it, not just on release.
-  const [liveDrag, setLiveDrag] = useState(null);
-  const section = React.useMemo(() => {
-    if (!liveDrag) return sectionProp;
-    const moved = { ...sectionProp, fixtures: sectionProp.fixtures.map((f) => (f.id === liveDrag.fxId ? { ...f, notchY: liveDrag.notchY } : f)) };
-    const refit = refitAutoStacks({ ...planogram, sections: [moved] }, fixtures, products).sections[0];
-    return refit === moved ? moved : { ...moved, fixtures: refit.fixtures };
-  }, [sectionProp, liveDrag, planogram, fixtures, products]);
+  // While a shelf is being dragged, the editor passes in every section as it will look when dropped (the shelf, its joined partners and
+  // the re-fitted auto-stacks), so stacks grow and shrink as you move it, not just on release. See applyShelfMove / PlanogramEditor.
   const heightPx = planogram.dims.h * scale;
   // section-wide rubberband multi-select: Ctrl/Cmd+drag over empty space, a shelf, or the
   // pegboard lassos whatever it touches — whole fixtures (by their bar) for a group reposition,
@@ -8344,7 +8401,7 @@ function SectionColumn({
               groupSelectedItems={groupSelectedItems}
               onClearGroupSelection={clearGroupSelection}
               onMoveGroupToFixture={onMoveGroupToFixture}
-              onLiveNotch={(n) => setLiveDrag(n === null ? null : { fxId: fx.id, notchY: n })}
+              onLiveNotch={(n) => onLiveDrag && onLiveDrag(n === null ? null : { fxId: fx.id, notchY: n })}
               onDropProduct={(productId, insertIndex) => onDropProductOnFixture(fx.id, productId, insertIndex)}
               onMovePlacement={onMovePlacement}
               performance={performance}
@@ -8996,7 +9053,8 @@ function ProductLibraryPanel({ products, schema, selectedId, placedCounts, onSel
   );
 }
 
-function OverlaySettingsPanel({ settings, schema, onChange, onClose }) {
+function OverlaySettingsPanel({ settings, schema, onChange, onClose, onSaveDefault, onApplyToAll, planogramCount = 0, category = "", categoryCount = 0, isDefault = false }) {
+  const [note, setNote] = useState("");
   const toggleInList = (listKey, value) => {
     const current = settings[listKey] || [];
     onChange({ [listKey]: current.includes(value) ? current.filter((v) => v !== value) : [...current, value] });
@@ -9081,6 +9139,25 @@ function OverlaySettingsPanel({ settings, schema, onChange, onClose }) {
         </label>
         <p className="text-[11px] text-slate-400">If values are getting cut off in narrow shelves, turn off labels and/or turn on wrap.</p>
       </div>
+
+      {(onSaveDefault || onApplyToAll) && (
+        <div className="border-t border-slate-100 pt-2 space-y-1.5">
+          <p className="text-[11px] text-slate-500">Defaults are kept {category ? <>per category. This planogram is in <span className="font-semibold">{category}</span>.</> : "for all planograms (this one has no Category set)."}</p>
+          <div className="grid grid-cols-2 gap-1.5">
+            {onSaveDefault && category && <button className={btnGhost + " !text-[11px]"} data-testid="overlay-save-default-category" onClick={() => { onSaveDefault(settings, category); setNote(`Saved as the default for ${category}.`); }}>Save as default for {category}</button>}
+            {onSaveDefault && <button className={btnGhost + " !text-[11px]"} data-testid="overlay-save-default" onClick={() => { onSaveDefault(settings, null); setNote("Saved as the default for planograms in any category without its own."); }}>Save as default for all categories</button>}
+            {onApplyToAll && category && categoryCount > 1 && <button className={btnGhost + " !text-[11px]"} data-testid="overlay-apply-category" onClick={() => {
+              if (!window.confirm(`Replace the overlay setup on all ${categoryCount} ${category} planograms with this one?`)) return;
+              onApplyToAll(settings, category); setNote(`Applied to all ${categoryCount} ${category} planograms.`);
+            }}>Apply to all {category} planograms</button>}
+            {onApplyToAll && planogramCount > 1 && <button className={btnGhost + " !text-[11px]"} data-testid="overlay-apply-all" onClick={() => {
+              if (!window.confirm(`Replace the overlay setup on all ${planogramCount} planograms, in every category, with this one?`)) return;
+              onApplyToAll(settings, null); setNote(`Applied to all ${planogramCount} planograms.`);
+            }}>Apply to all planograms</button>}
+          </div>
+          {note ? <p className="text-[11px] text-emerald-700">{note}</p> : <p className="text-[11px] text-slate-400">{isDefault ? "This planogram is using a default." : "This planogram has its own setup."}</p>}
+        </div>
+      )}
     </div>
   );
 }
@@ -10143,7 +10220,7 @@ function BuildStamp() {
   return <span className="text-[10px] font-mono text-slate-500 hidden md:inline" title="Build version: commit count · commit · build time">{stamp}</span>;
 }
 
-function PlanogramEditor({ planogram, products, fixtures, performance, productSchema, planogramSchema, resetThresholds, dosTargets, stores, capacityWarningsEnabled, onAssignStores, onUpdate: onUpdateRaw, onBack, allPlanograms, onCreateVersion, onOpenVersion, onMakeLive, onResolveIssue, onDraftReset, draftingReset, onApproveResetDraft, onDiscardResetDraft }) {
+function PlanogramEditor({ overlayDefaults, onSaveOverlayDefault, onApplyOverlayToAll, planogramCount, categoryCount, planogram, products, fixtures, performance, productSchema, planogramSchema, resetThresholds, dosTargets, stores, capacityWarningsEnabled, onAssignStores, onUpdate: onUpdateRaw, onBack, allPlanograms, onCreateVersion, onOpenVersion, onMakeLive, onResolveIssue, onDraftReset, draftingReset, onApproveResetDraft, onDiscardResetDraft }) {
   const [presentMode, setPresentMode] = useState(false);
   // Undo / redo for the layout (sections, their fixtures and products, planogram size and base). Every edit goes through
   // onUpdate, so that is where each "before" is captured. Edits that arrive within 700ms of each other (typing a name or
@@ -10345,7 +10422,8 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
   const [assigningStores, setAssigningStores] = useState(false);
   const [overlayPanelOpen, setOverlayPanelOpen] = useState(false);
   const dosTargetFor = useCallback((product) => getDosTargetDays(planogram.category || "", dosTargets, product), [planogram.category, dosTargets]);
-  const overlaySettings = planogram.overlaySettings || DEFAULT_OVERLAY_SETTINGS;
+  const planogramCategory = String(planogram.category || "").trim();
+  const overlaySettings = planogram.overlaySettings || (planogramCategory && overlayDefaults?.[planogramCategory]) || overlayDefaults?.__all || DEFAULT_OVERLAY_SETTINGS; // its own, else its category's saved default, else the all-categories default, else the built-in
   const updateOverlaySettings = (patch) => onUpdate({ ...planogram, overlaySettings: { ...overlaySettings, ...patch } });
   const [zoomLevel, setZoomLevel] = useState(1); // session-only canvas zoom, not saved with the planogram
 
@@ -10358,7 +10436,15 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
   const baseScale = clamp(Math.min(fitW, fitH), 1.2, 8);
   const scale = baseScale * zoomLevel;
   const textZoom = clamp(scale / 2, 0.6, 3); // box labels grow with the scale so a larger planogram stays readable
-  const joinedLayouts = computeJoinedGroupLayouts(planogram, fixtures, products);
+  // While a shelf is being dragged, everything is drawn as it will look when dropped: the shelf and any shelves joined to it moved,
+  // and the auto-stacked products re-fitted to the new headroom.
+  const [liveDrag, setLiveDrag] = useState(null);
+  const livePlanogram = React.useMemo(() => {
+    if (!liveDrag) return planogram;
+    const sections = applyShelfMove(planogram, fixtures, liveDrag.fxId, liveDrag.notchY);
+    return refitAutoStacks({ ...planogram, sections }, fixtures, products);
+  }, [planogram, fixtures, products, liveDrag]);
+  const joinedLayouts = computeJoinedGroupLayouts(livePlanogram, fixtures, products);
 
   const latestISO = getLatestWeekEnding(performance);
   const cutoffISO = getCutoffISO(latestISO, analysisWeeks);
@@ -10766,12 +10852,15 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
   const dragFixtureGroup = (sectionId, fxIds, deltaNotchY) => {
     if (!deltaNotchY) return;
     const idSet = new Set(fxIds);
+    // a joined shelf brings the shelves it is joined to (in other sections too)
+    const groups = new Set();
+    planogram.sections.forEach((sec) => sec.fixtures.forEach((f) => { if (idSet.has(f.id) && f.groupId) groups.add(f.groupId); }));
     mutateSections((secs) => secs.map((s) => {
-      if (s.id !== sectionId) return s;
+      if (s.id !== sectionId && !s.fixtures.some((f) => f.groupId && groups.has(f.groupId))) return s;
       return {
         ...s,
         fixtures: s.fixtures.map((f) => {
-          if (!idSet.has(f.id)) return f;
+          if (!(s.id === sectionId && idSet.has(f.id)) && !(f.groupId && groups.has(f.groupId))) return f;
           const def = fixtures.find((d) => d.id === f.fixtureId);
           const heightIn = def ? def.dims.h : 2;
           const maxNotchY = Math.max(0, planogram.dims.h - planogram.base - heightIn);
@@ -11086,7 +11175,7 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
                 <Layers size={12} /> Product Overlay
               </button>
               {overlayPanelOpen && (
-                <OverlaySettingsPanel settings={overlaySettings} schema={productSchema} onChange={updateOverlaySettings} onClose={() => setOverlayPanelOpen(false)} />
+                <OverlaySettingsPanel settings={overlaySettings} schema={productSchema} onChange={updateOverlaySettings} onClose={() => setOverlayPanelOpen(false)} onSaveDefault={presentMode ? undefined : onSaveOverlayDefault} onApplyToAll={presentMode ? undefined : onApplyOverlayToAll} planogramCount={planogramCount} category={planogramCategory} categoryCount={categoryCount} isDefault={!planogram.overlaySettings} />
               )}
               <button
                 onClick={() => setHideImages((v) => !v)}
@@ -11246,10 +11335,11 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
           ) : (
             <div className="flex flex-col justify-center" style={{ minHeight: Math.max(0, fitBox.h - 60 - (topBarCollapsed || presentMode ? 0 : 44)), width: "max-content", minWidth: "100%" }}>
             <div className="flex gap-0 items-start mx-auto" style={{ width: "fit-content" }}>
-              {planogram.sections.map((section, idx) => (
+              {livePlanogram.sections.map((section, idx) => (
                 <div key={section.id} className="relative">
                   <SectionColumn
                     section={section}
+                    onLiveDrag={setLiveDrag}
                     index={idx}
                     total={planogram.sections.length}
                     planogram={planogram}
@@ -11264,7 +11354,7 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
                     active={!!activeSection && activeSection.id === section.id}
                     onActivate={setActiveSectionId}
                     joinedLayouts={joinedLayouts}
-                    onDragFixture={(fxId, notchY) => updateFixtureInst(section.id, fxId, { notchY })}
+                    onDragFixture={(fxId, notchY) => mutateSections((secs) => applyShelfMove({ ...planogram, sections: secs }, fixtures, fxId, notchY))}
                     onDragFixtureGroup={dragFixtureGroup}
                     onDropProductOnFixture={(fxId, productId, insertIndex, pegCoords) => addPlacement(section.id, fxId, productId, insertIndex, pegCoords)}
                     onMountFixture={(sourceSectionId, sourceFixtureId, targetFixtureId, xOffset, notchY) => mountFixtureOnPegboard(sourceSectionId, sourceFixtureId, section.id, targetFixtureId, xOffset, notchY)}
@@ -15693,6 +15783,7 @@ function AppContent({ session }) {
   const [imageRepo, setImageRepo] = useState(DEFAULT_IMAGE_REPO);
   const [upcLookup, setUpcLookup] = useState(DEFAULT_UPC_LOOKUP);
   const [capacityWarningsEnabled, setCapacityWarningsEnabled] = useState(true);
+  const [overlayDefaults, setOverlayDefaults] = useState({}); // saved product-overlay setups for planograms that have none of their own: { __all, [category] }
   const [products, setProducts] = useState([]);
   const [fixtures, setFixtures] = useState([]);
   const [planograms, setPlanograms] = useState([]);
@@ -15757,7 +15848,7 @@ function AppContent({ session }) {
 
     (async () => {
       try {
-        const [pSchema, fSchema, pogSchema, storeSch, pkField, imgRepo, upcLk, capWarn, prods, fixs, pogs, perf, strs, savedMode, savedStoreId, savedEvents, savedEventTypes, savedTaskTypes, savedResetThresholds, savedDosTargets, savedLabor, savedCompliance, savedPhotoPlano, savedMultiRetailer, savedUpcStyle] = await Promise.all([
+        const [pSchema, fSchema, pogSchema, storeSch, pkField, imgRepo, upcLk, capWarn, prods, fixs, pogs, perf, strs, savedMode, savedStoreId, savedEvents, savedEventTypes, savedTaskTypes, savedResetThresholds, savedDosTargets, savedLabor, savedCompliance, savedPhotoPlano, savedMultiRetailer, savedUpcStyle, savedOverlayDefault] = await Promise.all([
           safeGet("schema:product"),
           safeGet("schema:fixture"),
           safeGet("schema:planogram"),
@@ -15783,6 +15874,7 @@ function AppContent({ session }) {
           safeGet("schema:photoPlanogram"),
           safeGet("schema:multiRetailer"),
           safeGet("schema:upcFormat"),
+          safeGet("settings:overlayDefault"),
         ]);
         if (settled) return; // the timeout already fired and the app moved on — don't clobber state after the fact
         if (pSchema) setProductSchema(JSON.parse(pSchema));
@@ -15793,6 +15885,7 @@ function AppContent({ session }) {
         if (imgRepo) setImageRepo({ ...DEFAULT_IMAGE_REPO, ...JSON.parse(imgRepo) });
         if (upcLk) setUpcLookup({ ...DEFAULT_UPC_LOOKUP, ...migrateUpcLookup(JSON.parse(upcLk)) });
         if (capWarn !== null) setCapacityWarningsEnabled(capWarn === "true");
+        if (savedOverlayDefault) { try { const m = JSON.parse(savedOverlayDefault); if (m && typeof m === "object") setOverlayDefaults(Object.fromEntries(Object.entries(m).map(([k, v]) => [k, { ...DEFAULT_OVERLAY_SETTINGS, ...v }]))); } catch (e) { /* ignore a bad value */ } }
         if (savedMode) setAppModeState(savedMode);
         if (planIdFromHash(window.location.hash) && !isRestricted) setAppModeState("assortment"); // a shared plan link opens the Assortment Planner
         if (savedStoreId) setSelectedStoreIdState(savedStoreId);
@@ -15872,6 +15965,15 @@ function AppContent({ session }) {
       safeSet("settings:upcLookup", JSON.stringify(next));
       return next;
     });
+  };
+  const saveOverlayDefault = (settings, category) => {
+    const next = { ...overlayDefaults, [category || "__all"]: { ...settings } };
+    setOverlayDefaults(next); safeSet("settings:overlayDefault", JSON.stringify(next));
+  };
+  const applyOverlayToAll = (settings, category) => {
+    const next = planograms.map((p) => (!category || String(p.category || "").trim() === category ? { ...p, overlaySettings: { ...settings } } : p));
+    setPlanograms(next);
+    next.forEach((p, i) => { if (p !== planograms[i]) saveIndexed("planogram", p); });
   };
   const updateCapacityWarningsEnabled = (next) => { setCapacityWarningsEnabled(next); safeSet("settings:capacityWarnings", String(next)); };
 
@@ -16681,6 +16783,11 @@ function AppContent({ session }) {
           />
         ) : activePlanogram ? (
           <PlanogramEditor
+            overlayDefaults={overlayDefaults}
+            onSaveOverlayDefault={saveOverlayDefault}
+            onApplyOverlayToAll={applyOverlayToAll}
+            planogramCount={planograms.length}
+            categoryCount={activePlanogram ? planograms.filter((p) => String(p.category || "").trim() === String(activePlanogram.category || "").trim() && String(p.category || "").trim()).length : 0}
             planogramSchema={planogramSchema}
             planogram={activePlanogram}
             products={products}

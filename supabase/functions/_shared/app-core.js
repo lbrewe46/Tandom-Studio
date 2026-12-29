@@ -508,6 +508,8 @@ const HELP_SECTIONS = [
       { type: "p", text: "A planogram is organized into **sections**, each holding a vertical stack of **fixtures** — Shelf, Pegboard, Hook Rail, Basket, or Divider Bar — snapped to 1-inch notches. Drag a fixture from the library into a section to add it, and drag it up or down to reslot it to a new notch position. A fixture that is deeper than the planogram can't be added: the Add Fixture box says the shelf selected will not fit in the planogram dimensions and disables Add until you pick a shallower fixture or increase the planogram's depth. To delete a selected fixture or product, use the **trash can** at the top of the right-hand panel (the Remove button at the bottom does the same)." },
       { type: "p", text: "**Stacking.** In the product panel, Facings has **Wide**, **High** and **Deep**. Tick **Stack automatically to the available height** and High follows the room under the shelf above. To keep one product lower than the shelf allows, set **Max high** under it (for example 2): that product stops at 2 high while the others on the shelf still stack to the available height. \"No limit\" means the shelf height alone decides. Auto-stacked products re-fit as you drag a shelf, so you see the stacks grow and shrink before you let go. The **Auto-stack this shelf** button turns auto-stacking on for every product on the shelf and keeps each product's own Max high." },
       { type: "p", text: "**Facing Alignment** (Left, Spread, Right) is set per shelf in the Fixture panel. Shelves that are **joined** lay their products out as one continuous run, so the alignment applies across the whole joined width: Spread distributes the products evenly over all the joined shelves together, and Right pushes them to the far end of the last shelf. Choosing an alignment on one joined shelf sets it for every shelf in the join." },
+      { type: "p", text: "**Product Overlay defaults.** The overlay (revenue, margin and so on shown on the facings) is set per planogram. In the overlay panel, Defaults are kept **by Category**. **Save as default for [Category]** makes the current setup the starting point for every planogram in that Category that has none of its own, including new ones; **Save as default for all categories** does the same for planograms in any other Category. **Apply to all [Category] planograms** and **Apply to all planograms** copy the current setup onto them, after you confirm. With several facings of one product, the overlay shows once, across all of them." },
+      { type: "p", text: "**Joined shelves move together.** Drag one shelf of a joined run up or down and the shelves joined to it (in the neighboring sections) move by the same amount, so the run stays level, and auto-stacked products on all of them re-fit to the new headroom while you drag. A product that starts on one joined shelf and runs onto the next is not an overhang; the \"in left\" / \"in overhang\" badge counts the room on each shelf of the run, and warns only if the whole run is too full." },
       { type: "p", text: "**Unplaced products.** A product that was on the planogram but didn't make the final cut can be kept in the planogram's **Unplaced** list instead of vanishing. Select the product on the shelf and choose **Move to unplaced** (the Remove button deletes it for good). Open the **Unplaced** tab in the Product Library panel to see the list with the date and reason, drag an item onto a shelf to place it (it leaves the list), or click the X to drop it from the list. Unplaced products use no space and count in no sales, space or performance figures. When you create a new version, only the products on the shelves carry forward; the new version starts with an empty Unplaced list, and the old version keeps its own. When an AI draft (a major reset, or an assortment draft) is approved, the items it could not fit, and any it removed to make room, go on the new version's Unplaced list automatically with the reason. Drafts only write to the list; they never read an older version's list. A **# Unplaced** column is available in the Planograms list (turn it on in the column picker)." },
       { type: "p", text: "**Starting a planogram.** On the New Planogram form, enter the **Number of Sections** and **Section Width** (48 in is a standard 4 ft section), plus the **Height**, **Depth** and **Base**. Tandom builds the sections for you, and the gondola is as wide as its sections: 2 sections of 48 in make a 96 in gondola. The form shows the width it will build. You can add more with **Add Section** (the dashed button after the last section, or in the Planogram Attributes tab), and rename, resize, reorder or delete any section afterwards." },
       { type: "p", text: "Products come from the Product Library and are placed by dragging them onto a fixture. On a shelf, products pack left to right; on a pegboard, drop a product onto an open peg position." },
@@ -936,6 +938,18 @@ function refitAutoStacks(planogram, fixtureDefs, products) {
 }
 
 
+// Gives each product's first facing the width of ALL its facings (spanWIn), so its overlay (revenue, etc.) can spread across them.
+function addFacingSpans(boxes) {
+  for (let i = 0; i < boxes.length; i++) {
+    if ((boxes[i].facing || 0) !== 0) continue;
+    let j = i;
+    while (j + 1 < boxes.length && boxes[j + 1].placement.id === boxes[i].placement.id && (boxes[j + 1].facing || 0) === (boxes[j].facing || 0) + 1) j++;
+    boxes[i].spanWIn = boxes[j].xIn + boxes[j].wIn - boxes[i].xIn;
+  }
+  return boxes;
+}
+
+
 function layoutFixtureBoxes(fixtureInst, fixtureDef, products) {
   const widthIn = fixtureDef ? fixtureDef.dims.w : 24;
   const alignment = fixtureInst.alignment || "left"; // "left" | "right" | "spread"
@@ -956,7 +970,7 @@ function layoutFixtureBoxes(fixtureInst, fixtureDef, products) {
     const w = nominalW * squeeze;
     const overhangIn = prod.overhangIn || 0;
     const stack = getStackDims(prod, pl, products);
-    for (let i = 0; i < (pl.facings || 1); i++) items.push({ placement: pl, product: prod, wIn: w, overhangIn, effectiveDims, stack });
+    for (let i = 0; i < (pl.facings || 1); i++) items.push({ placement: pl, product: prod, wIn: w, overhangIn, effectiveDims, stack, facing: i });
   });
 
   const totalContentWidth = items.reduce((s, it) => s + it.wIn, 0);
@@ -966,25 +980,26 @@ function layoutFixtureBoxes(fixtureInst, fixtureDef, products) {
   if (alignment === "right") {
     let cursor = Math.max(0, widthIn - totalContentWidth);
     items.forEach((it) => {
-      boxes.push({ placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: isOverflow(cursor, it), effectiveDims: it.effectiveDims, stack: it.stack });
+      boxes.push({ placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: isOverflow(cursor, it), effectiveDims: it.effectiveDims, stack: it.stack, facing: it.facing });
       cursor += it.wIn;
     });
   } else if (alignment === "spread" && items.length > 1 && totalContentWidth < widthIn) {
     const gap = (widthIn - totalContentWidth) / (items.length - 1);
     let cursor = 0;
     items.forEach((it) => {
-      boxes.push({ placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: isOverflow(cursor, it), effectiveDims: it.effectiveDims, stack: it.stack });
+      boxes.push({ placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: isOverflow(cursor, it), effectiveDims: it.effectiveDims, stack: it.stack, facing: it.facing });
       cursor += it.wIn + gap;
     });
   } else {
     // left (default), and also the fallback when "spread" has nothing to spread (0-1 items, or content already overflows)
     let cursor = 0;
     items.forEach((it) => {
-      boxes.push({ placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: isOverflow(cursor, it), effectiveDims: it.effectiveDims, stack: it.stack });
+      boxes.push({ placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: isOverflow(cursor, it), effectiveDims: it.effectiveDims, stack: it.stack, facing: it.facing });
       cursor += it.wIn;
     });
   }
 
+  addFacingSpans(boxes);
   return { boxes, totalWidth: totalContentWidth, widthIn };
 }
 
@@ -1044,4 +1059,4 @@ function applyResetDraftChanges(sections, changes) {
 }
 
 
-export { ORIENTATIONS, PENDING_LEAD_DAYS, todayISO, addDaysISO, effectivePlanogramStatus, getFamilyMasterId, getFamilyMembers, getPredecessorPlanogram, cloneSectionsWithNewIds, makePlanogramVersion, uid, getAttrByLabel, makeStoreMatcher, storeScopeFilter, storeMatchesScope, storeScopeLabel, getLatestWeekEnding, getCutoffISO, aggregateProductPerformanceRange, IMPACT_METRICS, rollupImpactRows, IMPACT_DIMENSIONS, rollupResetImpact, getPlacementSpaceIn, DOS_EXCESS_FACTOR, getDosTargetDays, getDaysOfSupply, getCasePackFill, DEFAULT_RESET_THRESHOLDS, getResetThreshold, HELP_SECTIONS, getEffectiveDims, getOrientedFaceDims, getStackConfig, getStackDims, getShelfClearanceIn, getStackHeightProblem, getStackDepthProblem, AUTO_STACK_MAX, getAutoStackHigh, placedProductIds, unplacedFromDraft, refitAutoStacks, layoutFixtureBoxes, applyResetDraftChanges };
+export { ORIENTATIONS, PENDING_LEAD_DAYS, todayISO, addDaysISO, effectivePlanogramStatus, getFamilyMasterId, getFamilyMembers, getPredecessorPlanogram, cloneSectionsWithNewIds, makePlanogramVersion, uid, getAttrByLabel, makeStoreMatcher, storeScopeFilter, storeMatchesScope, storeScopeLabel, getLatestWeekEnding, getCutoffISO, aggregateProductPerformanceRange, IMPACT_METRICS, rollupImpactRows, IMPACT_DIMENSIONS, rollupResetImpact, getPlacementSpaceIn, DOS_EXCESS_FACTOR, getDosTargetDays, getDaysOfSupply, getCasePackFill, DEFAULT_RESET_THRESHOLDS, getResetThreshold, HELP_SECTIONS, getEffectiveDims, getOrientedFaceDims, getStackConfig, getStackDims, getShelfClearanceIn, getStackHeightProblem, getStackDepthProblem, AUTO_STACK_MAX, getAutoStackHigh, placedProductIds, unplacedFromDraft, refitAutoStacks, addFacingSpans, layoutFixtureBoxes, applyResetDraftChanges };
