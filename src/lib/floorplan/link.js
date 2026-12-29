@@ -2,7 +2,7 @@
 // A placement remembers which planogram it points to (planogramId) and the width and section cuts it had when it was placed.
 // The library is the source of truth: width drives feet, so these helpers compare the plan with the library and report what changed.
 import { gondolaById, effectiveFloorplanStatus } from "./model.js";
-import { blockSections, layoutPlacements } from "./geometry.js";
+import { blockSections, layoutPlacements, validateFloorPlan } from "./geometry.js";
 
 const EPS = 0.5; // inches
 const sum = (a) => a.reduce((n, x) => n + x, 0);
@@ -136,3 +136,14 @@ export function linkReport(plan, planograms, { today, settings } = {}) {
   return { library, links, doors, resize, issues, counts, linked: links.filter((l) => l.linked).length, total: links.length };
 }
 
+
+// What needs fixing on a plan, in the three groups the editor shows: the layout itself (blocks too small for their planograms, sections in two
+// blocks, and so on), the link to the planogram library (resized, retired, not ready by the event date, door count) and planograms that
+// need a different size. "To be drafted" is not counted: it is a request in progress, not a fault. Same rules as the editor's own list.
+export function floorPlanWarnings(plan, planograms, { today, settings } = {}) {
+  const layout = validateFloorPlan(plan, settings).filter((i) => i.type !== "unassigned_sections").length;
+  const link = linkReport(plan, planograms, { today, settings });
+  const links = link.issues.filter((i) => i.type !== "to_be_drafted").length;
+  const resize = link.resize.length;
+  return { layout, links, resize, total: layout + links + resize };
+}

@@ -4527,6 +4527,9 @@ const HELP_SECTIONS = [
       { type: "p", text: "**Product Overlay defaults.** The overlay (revenue, margin and so on shown on the facings) is set per planogram. In the overlay panel, Defaults are kept **by Category**. **Save as default for [Category]** makes the current setup the starting point for every planogram in that Category that has none of its own, including new ones; **Save as default for all categories** does the same for planograms in any other Category. **Apply to all [Category] planograms** and **Apply to all planograms** copy the current setup onto them, after you confirm. With several facings of one product, the overlay shows once, across all of them." },
       { type: "p", text: "**Joined shelves move together.** Drag one shelf of a joined run up or down and the shelves joined to it (in the neighboring sections) move by the same amount, so the run stays level, and auto-stacked products on all of them re-fit to the new headroom while you drag. A product that starts on one joined shelf and runs onto the next is not an overhang; the \"in left\" / \"in overhang\" badge counts the room on each shelf of the run, and warns only if the whole run is too full." },
       { type: "p", text: "**Unplaced products.** A product that was on the planogram but didn't make the final cut can be kept in the planogram's **Unplaced** list instead of vanishing. Select the product on the shelf and choose **Move to unplaced** (the Remove button deletes it for good). Open the **Unplaced** tab in the Product Library panel to see the list with the date and reason, drag an item onto a shelf to place it (it leaves the list), or click the X to drop it from the list. Unplaced products use no space and count in no sales, space or performance figures. When you create a new version, only the products on the shelves carry forward; the new version starts with an empty Unplaced list, and the old version keeps its own. When an AI draft (a major reset, or an assortment draft) is approved, the items it could not fit, and any it removed to make room, go on the new version's Unplaced list automatically with the reason. Drafts only write to the list; they never read an older version's list. A **# Unplaced** column is available in the Planograms list (turn it on in the column picker)." },
+      { type: "p", text: "**Warnings on the Planograms list.** A planogram with layout problems shows an amber **warning** badge on its card (and in a **Warnings** column in the list view). Hover it for the breakdown. It counts shelves over capacity, stacks too tall or too deep for their shelf, products on the Unplaced list, and ? placeholder boxes still on a shelf. The count does not depend on the Capacity warnings setting, and historical versions are not checked. In the filters, **Warnings** shows only planograms with warnings, or only one kind." },
+      { type: "p", text: "**Editing a product from a planogram.** Double-click a product in the Product Library panel to see its summary, then choose **Edit product** to open its library form over the planogram. Save (or Cancel) and you are back on the planogram exactly where you were, with the shelf still selected. Changes to the product (size, image, attributes) show on every planogram that uses it." },
+      { type: "p", text: "**Warnings on the Floor Planning list.** Click **Check for warnings** to look at every floor plan that is not historical. It runs only when you click, so opening the list stays light. Plans that need fixing get an amber badge (hover for the breakdown) and a Warnings column, and you can filter to plans with warnings or to one kind: **Layout** (blocks too small for their planograms, a section in two blocks), **Planogram links** (a planogram that was resized or retired, is not ready by the event date, or has the wrong door count) and **Resize needed**. The results stay until you leave the screen or check again; saving a plan refreshes that plan's flag." },
       { type: "p", text: "**Starting a planogram.** On the New Planogram form, enter the **Number of Sections** and **Section Width** (48 in is a standard 4 ft section), plus the **Height**, **Depth** and **Base**. Tandom builds the sections for you, and the gondola is as wide as its sections: 2 sections of 48 in make a 96 in gondola. The form shows the width it will build. You can add more with **Add Section** (the dashed button after the last section, or in the Planogram Attributes tab), and rename, resize, reorder or delete any section afterwards." },
       { type: "p", text: "Products come from the Product Library and are placed by dragging them onto a fixture. On a shelf, products pack left to right; on a pegboard, drop a product onto an open peg position." },
       { type: "p", text: "Each product's **Overhang Allowance** controls how far it can extend past a shelf's edge before being flagged as overflow, and its **Squeeze Factor** controls how tightly it can be compressed against neighbors when space is tight — both are set per product in the Product Library." },
@@ -5944,6 +5947,51 @@ function NewPlanogramForm({ existingCategories, planogramSchema, onCreate, onCan
   );
 }
 
+// What is wrong with a planogram's layout, worked out from the layout itself (nothing is stored, so it can't go stale). Counts shelves
+// over capacity (the Capacity warnings setting only controls the red display in the editor, not this), stacks too tall or too deep for their shelf,
+// products on the Unplaced list, and "?" placeholder boxes still on a shelf. Pegboards are not judged for capacity.
+function computePlanogramWarnings(planogram, fixtures, products, productMap) {
+  const byId = productMap || new Map((products || []).map((p) => [p.id, p]));
+  // only the products this planogram uses, so the lookups inside the layout code stay short on a big library
+  const ids = new Set();
+  (planogram.sections || []).forEach((sec) => (sec.fixtures || []).forEach((fx) => (fx.placements || []).forEach((pl) => { if (pl.productId) ids.add(pl.productId); if (pl.cap?.productId) ids.add(pl.cap.productId); })));
+  const prods = [...ids].map((id) => byId.get(id)).filter(Boolean);
+  const w = { overCapacity: 0, stackTooTall: 0, stackTooDeep: 0, unplaced: (planogram.unplaced || []).length, placeholders: 0 };
+  const joined = computeJoinedGroupLayouts(planogram, fixtures, prods);
+  (planogram.sections || []).forEach((sec) => (sec.fixtures || []).forEach((fx) => {
+    const def = (fixtures || []).find((f) => f.id === fx.fixtureId);
+    (fx.placements || []).forEach((pl) => { if (byId.get(pl.productId)?.isPlaceholder) w.placeholders++; });
+    if (def?.type === "Pegboard") return;
+    const boxes = joined[fx.id] || layoutFixtureBoxes(fx, def, prods).boxes;
+    if (boxes.some((b) => b.overflow)) w.overCapacity++;
+    const clearance = getShelfClearanceIn(planogram, sec, fx, fixtures);
+    (fx.placements || []).forEach((pl) => {
+      const prod = byId.get(pl.productId);
+      if (!prod) return;
+      if (getStackHeightProblem(prod, pl, prods, clearance)) w.stackTooTall++;
+      else if (getStackDepthProblem(prod, pl, prods, def?.dims?.d)) w.stackTooDeep++;
+    });
+  }));
+  w.total = w.overCapacity + w.stackTooTall + w.stackTooDeep + w.unplaced + w.placeholders;
+  return w;
+}
+const PLANOGRAM_WARNING_TYPES = [
+  { id: "overCapacity", label: "Over capacity", one: "shelf over capacity", many: "shelves over capacity" },
+  { id: "stack", label: "Stack too tall or deep", one: "stack too tall or deep", many: "stacks too tall or deep" },
+  { id: "unplaced", label: "Unplaced products", one: "unplaced product", many: "unplaced products" },
+  { id: "placeholders", label: "Placeholders", one: "placeholder box", many: "placeholder boxes" },
+];
+const warningCountOf = (w, typeId) => (typeId === "stack" ? w.stackTooTall + w.stackTooDeep : w[typeId] || 0);
+function PlanogramWarningBadge({ w, compact }) {
+  if (!w || !w.total) return null;
+  const parts = PLANOGRAM_WARNING_TYPES.map((t) => ({ n: warningCountOf(w, t.id), t })).filter((x) => x.n > 0).map((x) => `${x.n} ${x.n === 1 ? x.t.one : x.t.many}`);
+  return (
+    <span title={parts.join("\n")} data-testid="planogram-warning-badge" className="inline-flex items-center gap-1 text-[10px] font-semibold rounded-full px-2 py-0.5 bg-amber-100 text-amber-800 border border-amber-300 shrink-0">
+      <AlertTriangle size={10} /> {compact ? w.total : `${w.total} warning${w.total !== 1 ? "s" : ""}`}
+    </span>
+  );
+}
+
 // Columns of the Planograms list view. `editable` columns can be changed in place; the rest are shown for reference.
 const PLANOGRAM_LIST_COLUMNS = [
   { id: "name", label: "Name", editable: true, defaultOn: true, locked: true },
@@ -5953,6 +6001,7 @@ const PLANOGRAM_LIST_COLUMNS = [
   { id: "cluster", label: "Cluster", editable: true, defaultOn: true },
   { id: "eventDate", label: "Event Date", editable: true, type: "date", defaultOn: true },
   { id: "sections", label: "# Sections", defaultOn: true },
+  { id: "warnings", label: "Warnings", defaultOn: true },
   { id: "unplaced", label: "# Unplaced", defaultOn: false },
   { id: "stores", label: "Stores assigned", defaultOn: true },
   { id: "dims", label: "Size (in)", defaultOn: false },
@@ -6025,6 +6074,15 @@ function PlanogramList({ planograms, stores, products, fixtures, productSchema, 
   const [bulkField, setBulkField] = useState("category");
   const [bulkValue, setBulkValue] = useState("");
 
+  const [warnFilter, setWarnFilter] = useState("all"); // all | any | overCapacity | stack | unplaced | placeholders
+  // layout warnings for every planogram except historical versions (old versions are history, not work to fix)
+  const warningsById = React.useMemo(() => {
+    const map = new Map((products || []).map((pr) => [pr.id, pr]));
+    const out = {};
+    planograms.forEach((p) => { if (effectivePlanogramStatus(p) !== "historical") { try { out[p.id] = computePlanogramWarnings(p, fixtures || [], products || [], map); } catch (e) { /* an unreadable planogram just shows no flag */ } } });
+    return out;
+  }, [planograms, fixtures, products]);
+  const warnedCount = Object.values(warningsById).filter((w) => w.total > 0).length;
   const categories = Array.from(new Set(planograms.map((p) => p.category).filter(Boolean))).sort();
   const applyBulk = () => {
     const col = columns.find((c) => c.id === bulkField);
@@ -6060,6 +6118,7 @@ function PlanogramList({ planograms, stores, products, fixtures, productSchema, 
     .filter((p) => statusFilter.size === 0 || statusFilter.has(effectivePlanogramStatus(p)))
     .filter((p) => !dateFrom || (p.eventDate && p.eventDate >= dateFrom))
     .filter((p) => !dateTo || (p.eventDate && p.eventDate <= dateTo))
+    .filter((p) => { const w = warningsById[p.id]; return warnFilter === "all" || (!!w && (warnFilter === "any" ? w.total > 0 : warningCountOf(w, warnFilter) > 0)); })
     .sort((a, b) => {
       // names compare case-insensitively and with numbers in numeric order, so "8FT" comes before "12FT"
       const byName = (a.name || "").localeCompare(b.name || "", undefined, { numeric: true, sensitivity: "base" });
@@ -6221,6 +6280,20 @@ function PlanogramList({ planograms, stores, products, fixtures, productSchema, 
               </button>
             ))}
           </div>
+          <div className="flex items-center gap-1.5 flex-wrap border-t border-slate-100 pt-2.5">
+            <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide mr-0.5">Warnings</span>
+            {[{ id: "all", label: "All" }, { id: "any", label: `With warnings (${warnedCount})` }, ...PLANOGRAM_WARNING_TYPES].map((o) => (
+              <button
+                key={o.id}
+                data-testid={"warn-filter-" + o.id}
+                onClick={() => setWarnFilter(o.id)}
+                title={o.id === "all" ? "Show every planogram" : o.id === "any" ? "Only planograms with at least one layout warning (historical versions are not checked)" : undefined}
+                className={`text-xs rounded-full px-3 py-1 border font-medium ${warnFilter === o.id ? "bg-amber-500 border-amber-500 text-slate-900" : "border-slate-300 text-slate-600 hover:bg-slate-50"}`}
+              >
+                {o.label}
+              </button>
+            ))}
+          </div>
         </div>
       )}
 
@@ -6328,6 +6401,7 @@ function PlanogramList({ planograms, stores, products, fixtures, productSchema, 
                     }
                     if (c.id === "status") return <PlanogramStatusBadge status={effectivePlanogramStatus(p)} />;
                     if (c.id === "sections") return <span className="text-slate-500">{p.sections.length}</span>;
+                    if (c.id === "warnings") return warningsById[p.id]?.total ? <PlanogramWarningBadge w={warningsById[p.id]} compact /> : <span className="text-slate-300">–</span>;
                     if (c.id === "unplaced") return <span className="text-slate-500">{(p.unplaced || []).length}</span>;
                     if (c.id === "dims") return <span className="text-slate-500 font-mono">{p.dims.h}×{p.dims.w}×{p.dims.d}</span>;
                     if (c.id === "stores") {
@@ -6406,6 +6480,7 @@ function PlanogramList({ planograms, stores, products, fixtures, productSchema, 
                   {p.masterId && <span className="text-[10px] font-mono font-semibold text-slate-400 border border-slate-200 rounded px-1">v{p.versionNumber || 1}</span>}
                 </div>
                 <div className="shrink-0 flex items-center gap-1.5">
+                  <PlanogramWarningBadge w={warningsById[p.id]} />
                   <PlanogramStatusBadge status={effectivePlanogramStatus(p)} />
                   {p.resetDraft && !p.resetDraft.reviewed && <span className="text-[10px] font-semibold uppercase tracking-wide rounded-full px-2 py-0.5 bg-blue-50 text-blue-700 border border-blue-200 flex items-center gap-1"><Sparkles size={10} /> AI Draft Ready</span>}
                   {p.category && <span className="text-[10px] font-semibold uppercase tracking-wide rounded-full px-2 py-0.5" style={{ background: hashColor(p.category) + "33", color: hashColor(p.category) }}>{p.category}</span>}
@@ -8517,6 +8592,7 @@ function AddFixturePopover({ fixtures, onAdd, onClose, sectionName, planogramDep
 function PlacementInspector({ placement, product, metrics, capFocus, onSelectBase, weeks, onChange, onRemove, onMoveToUnplaced, onClose, isPegboard, pegboardHeightIn, products, clearanceIn, shelfDepthIn, dosTargetDays }) {
   const [capQuery, setCapQuery] = useState("");
   const [swapQuery, setSwapQuery] = useState(""); // replacing a ? box with a real product
+  const [refusedCap, setRefusedCap] = useState(null); // a cap-facing change the shelf has no room for: { facing, why }
   const stack = product ? getStackDims(product, placement, products || []) : null;
   const clearance = isPegboard ? Infinity : clearanceIn;
   // a change that makes the stack taller than the shelf above allows is refused (the editor also
@@ -8773,11 +8849,33 @@ function PlacementInspector({ placement, product, metrics, capFocus, onSelectBas
                 <select
                   className={inputCls + " !w-auto"}
                   value={placement.cap.orientation || "front"}
-                  onChange={(e) => { const cap = { ...placement.cap, orientation: e.target.value }; if (canApply({ cap })) onChange({ ...placement, cap }); }}
+                  onChange={(e) => {
+                    const cap = { ...placement.cap, orientation: e.target.value };
+                    if (canApply({ cap })) { setRefusedCap(null); onChange({ ...placement, cap }); return; }
+                    // a taller facing: keep as many cap units as still fit (e.g. 3 top-facing units become 2 front-facing) and say so
+                    for (let n = (cap.count || 1) - 1; n >= 1; n--) {
+                      const fewer = { ...cap, count: n };
+                      if (canApply({ cap: fewer })) { onChange({ ...placement, cap: fewer }); setRefusedCap({ facing: e.target.value, cap: fewer, why: `Cap facing ${e.target.value} is taller, so Cap units high went from ${cap.count} to ${n} to fit under the shelf above.`, ok: true }); return; }
+                    }
+                    // say why, instead of quietly snapping back to the old facing
+                    const next = getStackDims(product, placement.autoStack ? { ...placement, cap, high: 1 } : { ...placement, cap }, products || []);
+                    const why = Number.isFinite(clearance) && next.heightIn > clearance + 1e-6
+                      ? `With the cap facing ${e.target.value}, this stack would be ${f1(next.heightIn)}in tall, but there is only ${f1(clearance)}in under the shelf above. It was not changed. Lower "Cap units high" or the stack's height, or move the shelf above up, then try again.`
+                      : `With the cap facing ${e.target.value}, the stack would reach ${f1(next.stackDepthIn)}in back, but this shelf is only ${f1(shelfDepthIn)}in deep. It was not changed.`;
+                    setRefusedCap({ facing: e.target.value, cap, why });
+                  }}
                 >
                   {ORIENTATIONS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
                 </select>
               </div>
+              {refusedCap && (
+                <div className={`text-[11px] rounded-md px-2 py-1.5 border ${refusedCap.ok ? "bg-emerald-50 text-emerald-800 border-emerald-200" : "bg-amber-50 text-amber-800 border-amber-200"}`} data-testid="cap-facing-refused">
+                  {refusedCap.why}
+                  <div className="mt-1 flex gap-3">
+                    <button className="underline" onClick={() => setRefusedCap(null)}>OK</button>
+                  </div>
+                </div>
+              )}
               {stepper("Cap units high", placement.cap.count || 1, (n) => ({ cap: { ...placement.cap, count: n } }), 1)}
             </div>
           )}
@@ -8821,7 +8919,7 @@ function PlacementInspector({ placement, product, metrics, capFocus, onSelectBas
 
 // Double-click a product in the library: everything about it in one place: details, how it sells, and where and
 // how it sits on this planogram (stack, units, days of supply, pack-out).
-function ProductSummaryModal({ product, schema, planogram, products, fixtures, performance, cutoffISO, storeId, dosTargets, weeks, onClose }) {
+function ProductSummaryModal({ product, schema, planogram, products, fixtures, performance, cutoffISO, storeId, dosTargets, weeks, onClose, onEdit }) {
   useEffect(() => {
     const onKey = (e) => { if (e.key === "Escape") onClose(); };
     window.addEventListener("keydown", onKey);
@@ -8854,7 +8952,10 @@ function ProductSummaryModal({ product, schema, planogram, products, fixtures, p
             <p className="text-xs text-slate-500 font-mono">{product.sku ? `SKU ${product.sku} · ` : ""}{product.dims.h} × {product.dims.w} × {product.dims.d} in (H × W × D)</p>
             {product.resetProtected && <span className="inline-block mt-1 text-[10px] font-semibold uppercase tracking-wide rounded-full px-2 py-0.5 bg-sky-50 text-sky-700 border border-sky-200">Core / Must-Carry</span>}
           </div>
-          <button onClick={onClose} className="text-slate-400 hover:text-slate-600"><X size={18} /></button>
+          <div className="flex items-center gap-3 shrink-0">
+            {onEdit && <button className={btnGhost + " !text-xs"} data-testid="summary-edit-product" onClick={onEdit}><Pencil size={12} /> Edit product</button>}
+            <button onClick={onClose} className="text-slate-400 hover:text-slate-600"><X size={18} /></button>
+          </div>
         </div>
         <div className="grid md:grid-cols-2 gap-5 p-5 text-sm">
           <div className="space-y-4">
@@ -10220,7 +10321,7 @@ function BuildStamp() {
   return <span className="text-[10px] font-mono text-slate-500 hidden md:inline" title="Build version: commit count · commit · build time">{stamp}</span>;
 }
 
-function PlanogramEditor({ overlayDefaults, onSaveOverlayDefault, onApplyOverlayToAll, planogramCount, categoryCount, planogram, products, fixtures, performance, productSchema, planogramSchema, resetThresholds, dosTargets, stores, capacityWarningsEnabled, onAssignStores, onUpdate: onUpdateRaw, onBack, allPlanograms, onCreateVersion, onOpenVersion, onMakeLive, onResolveIssue, onDraftReset, draftingReset, onApproveResetDraft, onDiscardResetDraft }) {
+function PlanogramEditor({ primaryKeyField, imageRepo, upcLookup, onUpdateProduct, overlayDefaults, onSaveOverlayDefault, onApplyOverlayToAll, planogramCount, categoryCount, planogram, products, fixtures, performance, productSchema, planogramSchema, resetThresholds, dosTargets, stores, capacityWarningsEnabled, onAssignStores, onUpdate: onUpdateRaw, onBack, allPlanograms, onCreateVersion, onOpenVersion, onMakeLive, onResolveIssue, onDraftReset, draftingReset, onApproveResetDraft, onDiscardResetDraft }) {
   const [presentMode, setPresentMode] = useState(false);
   // Undo / redo for the layout (sections, their fixtures and products, planogram size and base). Every edit goes through
   // onUpdate, so that is where each "before" is captured. Edits that arrive within 700ms of each other (typing a name or
@@ -10684,6 +10785,7 @@ function PlanogramEditor({ overlayDefaults, onSaveOverlayDefault, onApplyOverlay
   const [supplyReportOpen, setSupplyReportOpen] = useState(false);
   const [libraryProductId, setLibraryProductId] = useState(null); // product highlighted in the library and on the shelf
   const [summaryProductId, setSummaryProductId] = useState(null);
+  const [editingProductId, setEditingProductId] = useState(null); // the product being edited in the library form, opened over this planogram
   useEffect(() => {
     if (!stackNotice) return undefined;
     const t = setTimeout(() => setStackNotice(""), 6000);
@@ -11412,7 +11514,22 @@ function PlanogramEditor({ overlayDefaults, onSaveOverlayDefault, onApplyOverlay
           </button>
 
           {summaryProductId && products.find((p) => p.id === summaryProductId) && (
-            <ProductSummaryModal product={products.find((p) => p.id === summaryProductId)} schema={productSchema} planogram={planogram} products={products} fixtures={fixtures} performance={performance} cutoffISO={cutoffISO} storeId={activeStoreId} dosTargets={dosTargets} weeks={analysisWeeks} onClose={() => setSummaryProductId(null)} />
+            <ProductSummaryModal product={products.find((p) => p.id === summaryProductId)} schema={productSchema} planogram={planogram} products={products} fixtures={fixtures} performance={performance} cutoffISO={cutoffISO} storeId={activeStoreId} dosTargets={dosTargets} weeks={analysisWeeks} onClose={() => setSummaryProductId(null)} onEdit={onUpdateProduct && !presentMode ? () => { setEditingProductId(summaryProductId); setSummaryProductId(null); } : undefined} />
+          )}
+          {editingProductId && products.find((p) => p.id === editingProductId) && (
+            <div className="fixed inset-0 z-50 bg-slate-900/50 overflow-auto p-4 sm:p-8" data-testid="product-edit-overlay" onClick={(e) => e.stopPropagation()}>
+              <div className="max-w-3xl mx-auto bg-white rounded-xl shadow-2xl p-5">
+                <ProductForm
+                  schema={productSchema}
+                  initial={products.find((p) => p.id === editingProductId)}
+                  primaryKeyField={primaryKeyField}
+                  imageRepo={imageRepo}
+                  upcLookup={upcLookup}
+                  onCancel={() => setEditingProductId(null)}
+                  onSave={(p) => { onUpdateProduct(p); setEditingProductId(null); }}
+                />
+              </div>
+            </div>
           )}
           {supplyReportOpen && (
             <SupplyReportModal planogram={planogram} products={products} performance={performance} cutoffISO={cutoffISO} storeId={activeStoreId} dosTargets={dosTargets} weeks={analysisWeeks} onClose={() => setSupplyReportOpen(false)} />
@@ -16783,6 +16900,10 @@ function AppContent({ session }) {
           />
         ) : activePlanogram ? (
           <PlanogramEditor
+            primaryKeyField={primaryKeyField}
+            imageRepo={imageRepo}
+            upcLookup={upcLookup}
+            onUpdateProduct={updateProductEntity}
             overlayDefaults={overlayDefaults}
             onSaveOverlayDefault={saveOverlayDefault}
             onApplyOverlayToAll={applyOverlayToAll}

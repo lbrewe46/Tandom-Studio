@@ -10,7 +10,7 @@ import {
 } from "./lib/floorplan/index.js";
 import AdjacencyRules from "./AdjacencyRules.jsx";
 import FixtureLibrary from "./FixtureLibrary.jsx";
-import { loadAdjacency, loadFixtureLibrary, saveFixtureLibrary, loadFloorPlanList, loadFloorPlan, saveFloorPlan, setFloorPlanStatus, deleteFloorPlan, loadBlueprintList, loadBlueprint, saveBlueprint } from "./lib/db.js";
+import { loadAdjacency, loadFixtureLibrary, saveFixtureLibrary, loadFloorPlanList, loadFloorPlansForRequests, loadFloorPlan, saveFloorPlan, setFloorPlanStatus, deleteFloorPlan, loadBlueprintList, loadBlueprint, saveBlueprint } from "./lib/db.js";
 
 const inputCls = "w-full border border-slate-300 rounded px-2 py-1.5 text-sm bg-white focus:outline-none focus:ring-1 focus:ring-amber-400";
 const labelCls = "block text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-1";
@@ -484,11 +484,31 @@ function NewPlanFlow({ stores, blueprints, onCreate, onCancel }) {
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------
-function PlanList({ rows, stores, user, onOpen, onNew, onDelete, loading, error, onReload, onRules, onFixtures }) {
+const FP_WARNING_TYPES = [
+  { id: "layout", label: "Layout", one: "layout problem", many: "layout problems" },
+  { id: "links", label: "Planogram links", one: "planogram link problem", many: "planogram link problems" },
+  { id: "resize", label: "Resize needed", one: "planogram needs another size", many: "planograms need another size" },
+];
+function FloorPlanWarningBadge({ w }) {
+  if (!w || !w.total) return null;
+  const parts = FP_WARNING_TYPES.filter((t) => w[t.id] > 0).map((t) => `${w[t.id]} ${w[t.id] === 1 ? t.one : t.many}`);
+  return (
+    <span title={parts.join("\n")} data-testid="floorplan-warning-badge" className="inline-flex items-center gap-1 text-[10px] font-semibold rounded-full px-2 py-0.5 bg-amber-100 text-amber-800 border border-amber-300">
+      <AlertTriangle size={10} /> {w.total} warning{w.total !== 1 ? "s" : ""}
+    </span>
+  );
+}
+
+function PlanList({ rows, stores, user, onOpen, onNew, onDelete, loading, error, onReload, onRules, onFixtures, planograms = [], warnings, onCheckWarnings, checking }) {
   const storeName = (id) => (id ? (stores.find((s) => s.id === id)?.name || id) : "Template");
   const resolved = useMemo(() => resolveStatuses(rows, todayISO()), [rows]);
   const [filter, setFilter] = useState("");
-  const shown = resolved.filter((p) => !filter || `${p.name} ${storeName(p.storeId)}`.toLowerCase().includes(filter.toLowerCase()));
+  const [warnFilter, setWarnFilter] = useState("all"); // all | any | layout | links | resize (only after a check)
+  const wOf = (id) => warnings?.byId?.[id];
+  const shown = resolved
+    .filter((p) => !filter || `${p.name} ${storeName(p.storeId)}`.toLowerCase().includes(filter.toLowerCase()))
+    .filter((p) => warnFilter === "all" || !warnings || (wOf(p.id) && (warnFilter === "any" ? wOf(p.id).total > 0 : wOf(p.id)[warnFilter] > 0)));
+  const flagged = warnings ? Object.values(warnings.byId).filter((w) => w.total > 0).length : 0;
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-3 flex-wrap">
@@ -497,24 +517,36 @@ function PlanList({ rows, stores, user, onOpen, onNew, onDelete, loading, error,
         <button className={btnCls} onClick={onReload}><RefreshCw size={12} /> Refresh</button>
         <button className={btnCls} onClick={onRules}>Adjacency rules</button>
         <button className={btnCls} onClick={onFixtures}>Fixture library</button>
+        <button className={btnCls} data-testid="check-floorplan-warnings" disabled={checking} onClick={onCheckWarnings} title="Looks at every floor plan that is not historical and flags the ones that need fixing. Runs only when you click.">
+          {checking ? <RefreshCw size={12} className="animate-spin" /> : <AlertTriangle size={12} />} {checking ? "Checking…" : "Check for warnings"}
+        </button>
         {can(user.role, "floorplan.edit") && <button className={btnPrimary + " ml-auto"} onClick={onNew}><Plus size={12} /> New floor plan</button>}
       </div>
       {error && <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">Couldn't load floor plans: {error}. If this is the first time, run the latest <code>supabase/schema.sql</code> in the Supabase SQL editor.</div>}
+      {warnings && (
+        <div className="flex items-center gap-1.5 flex-wrap text-xs" data-testid="floorplan-warning-bar">
+          <span className="text-slate-500 mr-1">{warnings.error ? `Couldn't check: ${warnings.error}` : `Checked ${new Date(warnings.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}: ${flagged} plan${flagged !== 1 ? "s" : ""} with warnings. Historical plans are not checked.`}</span>
+          {!warnings.error && [{ id: "all", label: "All" }, { id: "any", label: `With warnings (${flagged})` }, ...FP_WARNING_TYPES].map((o) => (
+            <button key={o.id} onClick={() => setWarnFilter(o.id)} className={`rounded-full px-3 py-1 border font-medium ${warnFilter === o.id ? "bg-amber-500 border-amber-500 text-slate-900" : "border-slate-300 text-slate-600 hover:bg-slate-50"}`}>{o.label}</button>
+          ))}
+        </div>
+      )}
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <table className="w-full text-sm">
-          <thead className="bg-slate-50 text-left text-xs text-slate-500"><tr><th className="px-3 py-2">Floor plan</th><th>Store</th><th>Status</th><th>Takes effect</th><th>Last saved</th><th /></tr></thead>
+          <thead className="bg-slate-50 text-left text-xs text-slate-500"><tr><th className="px-3 py-2">Floor plan</th><th>Store</th><th>Status</th>{warnings && <th>Warnings</th>}<th>Takes effect</th><th>Last saved</th><th /></tr></thead>
           <tbody>
             {shown.map((p) => (
               <tr key={p.id} className="border-t border-slate-100 hover:bg-slate-50 cursor-pointer" onClick={() => onOpen(p.id)}>
                 <td className="px-3 py-2 font-semibold text-slate-800">{p.name}</td>
                 <td>{storeName(p.storeId)}</td>
                 <td><StatusBadge status={p.effectiveStatus} /></td>
+                {warnings && <td>{wOf(p.id)?.total ? <FloorPlanWarningBadge w={wOf(p.id)} /> : <span className="text-slate-300">{p.status === "historical" ? "not checked" : "–"}</span>}</td>}
                 <td>{p.eventDate || <span className="text-slate-400">not set</span>}</td>
                 <td className="text-xs text-slate-500">{p.updatedAt ? new Date(p.updatedAt).toLocaleDateString() : ""}</td>
                 <td className="pr-3 text-right">{can(user.role, "floorplan.edit") && ["wip", "historical"].includes(p.status) && <button className="text-slate-400 hover:text-red-600" title="Delete" onClick={(e) => { e.stopPropagation(); onDelete(p); }}><Trash2 size={14} /></button>}</td>
               </tr>
             ))}
-            {!shown.length && <tr><td colSpan={6} className="px-3 py-8 text-center text-slate-400 text-sm">{loading ? "Loading…" : "No floor plans yet."}</td></tr>}
+            {!shown.length && <tr><td colSpan={warnings ? 7 : 6} className="px-3 py-8 text-center text-slate-400 text-sm">{loading ? "Loading…" : "No floor plans yet."}</td></tr>}
           </tbody>
         </table>
       </div>
@@ -633,7 +665,7 @@ function Editor({ initial, isNew, underlay, user, stores, planograms, adjDoc, fi
       const saved = await saveFloorPlan(plan, { isNew: isNewRow });
       setIsNewRow(false); setDirty(false); setPlanRaw((p) => ({ ...p, status: saved.status, approvedBy: saved.approvedBy, createdBy: saved.createdBy, updatedAt: saved.updatedAt }));
       setMsg({ kind: "ok", text: saved.status !== plan.status ? "Saved. Editing an approved plan sends it back to Work in progress so it can be approved again." : "Saved." });
-      onSaved?.(saved);
+      onSaved?.({ ...plan, status: saved.status }); // the plan as saved, so the list can re-check just this one
     } catch (e) { setMsg({ kind: "err", text: e.message || String(e) }); }
     setSaving(false);
   };
@@ -1417,6 +1449,8 @@ export default function FloorPlanningModule({ role, userId, stores = [], planogr
   const [error, setError] = useState("");
   const [opened, setOpened] = useState(null); // { plan, underlay, isNew }
   const [openErr, setOpenErr] = useState("");
+  const [warnings, setWarnings] = useState(null); // { at, byId, error } after "Check for warnings"; nothing is checked until asked
+  const [checking, setChecking] = useState(false);
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -1426,6 +1460,17 @@ export default function FloorPlanningModule({ role, userId, stores = [], planogr
   useEffect(() => { reload(); }, [reload]);
   useEffect(() => { loadAdjacency().then(setAdjDoc).catch(() => {}); loadFixtureLibrary().then(setFixDoc).catch(() => {}); }, []);
 
+  const checkWarnings = async () => {
+    setChecking(true);
+    try {
+      const r = await loadFloorPlansForRequests(); // every plan that is not historical, in full: one read, only when asked
+      if (!r.ok) { setWarnings({ at: Date.now(), byId: {}, error: r.error || "the plans could not be loaded" }); return; }
+      const today = todayISO();
+      const byId = {};
+      for (const plan of r.rows) { try { byId[plan.id] = floorPlanWarnings(plan, planograms, { today }); } catch (e) { /* an unreadable plan shows no flag */ } }
+      setWarnings({ at: Date.now(), byId });
+    } finally { setChecking(false); }
+  };
   const open = async (id) => {
     setOpenErr("");
     try {
@@ -1449,11 +1494,11 @@ export default function FloorPlanningModule({ role, userId, stores = [], planogr
   return (
     <div>
       {openErr && <div className="mb-3 text-xs text-red-700 bg-red-50 border border-red-200 rounded p-2">{openErr}</div>}
-      {view === "list" && <PlanList rows={rows} stores={stores} user={user} loading={loading} error={error} onReload={reload} onOpen={open} onNew={() => setView("new")} onDelete={del} onRules={() => setView("rules")} onFixtures={() => setView("fixtures")} />}
+      {view === "list" && <PlanList rows={rows} stores={stores} user={user} loading={loading} error={error} onReload={reload} onOpen={open} onNew={() => setView("new")} onDelete={del} onRules={() => setView("rules")} onFixtures={() => setView("fixtures")} planograms={planograms} warnings={warnings} onCheckWarnings={checkWarnings} checking={checking} />}
       {view === "fixtures" && <FixtureLibrary role={role} userId={userId} onBack={() => setView("list")} onChanged={setFixDoc} />}
       {view === "rules" && <AdjacencyRules role={role} userId={userId} stores={stores} onBack={() => setView("list")} onChanged={setAdjDoc} />}
       {view === "new" && <NewPlanFlow stores={stores} blueprints={blueprints} onCreate={create} onCancel={() => setView("list")} />}
-      {view === "editor" && opened && <Editor key={opened.plan.id} initial={opened.plan} isNew={opened.isNew} underlay={opened.underlay} user={user} stores={stores} planograms={planograms} adjDoc={adjDoc} fixDoc={fixDoc} otherPlans={rows} onLoadPlan={loadFloorPlan} performance={performance} products={products} productSchema={productSchema} onFixturesChanged={setFixDoc} onBack={() => { setView("list"); setOpened(null); reload(); }} onSaved={() => reload()} />}
+      {view === "editor" && opened && <Editor key={opened.plan.id} initial={opened.plan} isNew={opened.isNew} underlay={opened.underlay} user={user} stores={stores} planograms={planograms} adjDoc={adjDoc} fixDoc={fixDoc} otherPlans={rows} onLoadPlan={loadFloorPlan} performance={performance} products={products} productSchema={productSchema} onFixturesChanged={setFixDoc} onBack={() => { setView("list"); setOpened(null); reload(); }} onSaved={(saved) => { reload(); setWarnings((w) => (w && !w.error && saved?.id && w.byId[saved.id] !== undefined ? { ...w, byId: { ...w.byId, [saved.id]: floorPlanWarnings(saved, planograms, { today: todayISO() }) } } : w)); }} />}
     </div>
   );
 }
