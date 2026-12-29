@@ -185,6 +185,17 @@ test("high = whole units that fit under the shelf above", () => {
   assert.equal(getAutoStackHigh(A, { autoStack: true }, products, 500), 12); // capped
   assert.equal(getAutoStackHigh(A, { autoStack: true, high: 3 }, products, Infinity), 3); // unknown headroom: leave alone
 });
+test("a product's own max high is a ceiling on auto-stacking; the rest of the shelf is unaffected", () => {
+  assert.equal(getAutoStackHigh(A, { autoStack: true, maxHigh: 2 }, products, 500), 2);
+  assert.equal(getAutoStackHigh(A, { autoStack: true, maxHigh: 2 }, products, 12), 2);
+  assert.equal(getAutoStackHigh(A, { autoStack: true, maxHigh: 5 }, products, 12), 2); // the shelf still limits it
+  assert.equal(getAutoStackHigh(A, { autoStack: true, maxHigh: 1 }, products, 500), 1);
+  assert.equal(getAutoStackHigh(A, { autoStack: true, maxHigh: 0 }, products, 500), 12); // 0 / blank = no limit
+  const pg = { ...pog, sections: [{ id: "sec", fixtures: [fxAt("f1", 0, [{ id: "p1", productId: "a", facings: 2, autoStack: true, maxHigh: 2 }, { id: "p2", productId: "a", facings: 2, autoStack: true }]), fxAt("f2", 40)] }] };
+  const out = refitAutoStacks(pg, [{ id: "shelf", type: "Shelf", dims: { w: 48, h: 2, d: 20 } }], products);
+  const pls = out.sections[0].fixtures[0].placements;
+  assert.equal(pls[0].high, 2); assert.ok(pls[1].high > 2);
+});
 test("a cap's height is reserved before stacking", () => {
   assert.equal(getAutoStackHigh(A, { cap: { productId: "b", count: 1 } }, products, 14), 2); // (14-3)/5
 });

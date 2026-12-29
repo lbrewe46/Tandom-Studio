@@ -127,6 +127,51 @@ function getAttrByLabel(product, schema, labelCandidates) {
 }
 
 
+// Which store a performance row belongs to. With several retailers (banners) in one Tandom two of them can both have a
+// "Store 101", so a store number alone is not enough: a row's Retailer cell (or the retailer chosen for the whole load) narrows
+// the match to that retailer's stores. With no retailer given, a number or name that more than one store has is ambiguous and is
+// reported, never guessed. Returns a store id, null (no such store) or "ambiguous".
+function makeStoreMatcher(stores, defaultRetailer = "") {
+  const norm = (x) => String(x ?? "").trim().toLowerCase();
+  const all = (stores || []).filter((s) => s && s.id);
+  return (storeNum, storeName, retailerCell = "") => {
+    const retailer = norm(retailerCell) || norm(defaultRetailer);
+    const pool = retailer ? all.filter((s) => norm(s.retailer) === retailer) : all;
+    const pick = (test) => { const hits = pool.filter(test); return hits.length === 1 ? hits[0].id : hits.length > 1 ? "ambiguous" : null; };
+    const num = norm(storeNum), name = norm(storeName);
+    const byNum = num ? pick((s) => s.storeNumber && norm(s.storeNumber) === num) : null;
+    if (byNum) return byNum;
+    const byName = name ? pick((s) => norm(s.name) === name) : null;
+    if (byName) return byName;
+    return byNum === "ambiguous" || byName === "ambiguous" ? "ambiguous" : null;
+  };
+}
+
+
+// A store scope for performance views: "blended" (everyone), "r:<retailer>" (every store of one retailer or banner) or a store id.
+// storeScopeFilter turns it into what the aggregate functions take: null, a Set of store ids, or one store id.
+function storeScopeFilter(scope, stores) {
+  if (!scope || scope === "blended") return null;
+  if (String(scope).startsWith("r:")) {
+    const name = String(scope).slice(2).trim().toLowerCase();
+    return new Set((stores || []).filter((s) => String(s.retailer || "").trim().toLowerCase() === name).map((s) => s.id));
+  }
+  return scope;
+}
+
+function storeMatchesScope(recordStoreId, filter) {
+  if (!filter) return true;
+  if (typeof filter === "string") return recordStoreId === filter;
+  return filter.has(recordStoreId); // a retailer scope leaves out rows with no store attribution
+}
+
+function storeScopeLabel(scope, stores) {
+  if (!scope || scope === "blended") return "All stores (blended)";
+  if (String(scope).startsWith("r:")) return `All ${String(scope).slice(2)} stores`;
+  return (stores || []).find((x) => x.id === scope)?.name || "Store";
+}
+
+
 function getLatestWeekEnding(performanceMap) {
   let latest = null;
   Object.values(performanceMap).forEach((records) => {
@@ -150,7 +195,7 @@ function getCutoffISO(latestISO, weeks) {
 function aggregateProductPerformanceRange(productId, performanceMap, startISO, endISO, storeId) {
   const records = performanceMap[productId] || [];
   let inWindow = records.filter((r) => (!startISO || r.weekEnding >= startISO) && (!endISO || r.weekEnding <= endISO));
-  if (storeId) inWindow = inWindow.filter((r) => r.storeId === storeId);
+  if (storeId) inWindow = inWindow.filter((r) => storeMatchesScope(r.storeId, storeId));
   if (inWindow.length === 0) return { totalUnits: 0, totalSales: 0, totalCost: 0, grossProfit: 0, weeksOfData: 0 };
   const totalUnits = inWindow.reduce((s, r) => s + (r.units || 0), 0);
   const totalSales = inWindow.reduce((s, r) => s + (r.units || 0) * (r.price || 0), 0);
@@ -461,6 +506,8 @@ const HELP_SECTIONS = [
     title: "Planogram Editor Basics",
     blocks: [
       { type: "p", text: "A planogram is organized into **sections**, each holding a vertical stack of **fixtures** — Shelf, Pegboard, Hook Rail, Basket, or Divider Bar — snapped to 1-inch notches. Drag a fixture from the library into a section to add it, and drag it up or down to reslot it to a new notch position. A fixture that is deeper than the planogram can't be added: the Add Fixture box says the shelf selected will not fit in the planogram dimensions and disables Add until you pick a shallower fixture or increase the planogram's depth. To delete a selected fixture or product, use the **trash can** at the top of the right-hand panel (the Remove button at the bottom does the same)." },
+      { type: "p", text: "**Stacking.** In the product panel, Facings has **Wide**, **High** and **Deep**. Tick **Stack automatically to the available height** and High follows the room under the shelf above. To keep one product lower than the shelf allows, set **Max high** under it (for example 2): that product stops at 2 high while the others on the shelf still stack to the available height. \"No limit\" means the shelf height alone decides. Auto-stacked products re-fit as you drag a shelf, so you see the stacks grow and shrink before you let go. The **Auto-stack this shelf** button turns auto-stacking on for every product on the shelf and keeps each product's own Max high." },
+      { type: "p", text: "**Facing Alignment** (Left, Spread, Right) is set per shelf in the Fixture panel. Shelves that are **joined** lay their products out as one continuous run, so the alignment applies across the whole joined width: Spread distributes the products evenly over all the joined shelves together, and Right pushes them to the far end of the last shelf. Choosing an alignment on one joined shelf sets it for every shelf in the join." },
       { type: "p", text: "**Unplaced products.** A product that was on the planogram but didn't make the final cut can be kept in the planogram's **Unplaced** list instead of vanishing. Select the product on the shelf and choose **Move to unplaced** (the Remove button deletes it for good). Open the **Unplaced** tab in the Product Library panel to see the list with the date and reason, drag an item onto a shelf to place it (it leaves the list), or click the X to drop it from the list. Unplaced products use no space and count in no sales, space or performance figures. When you create a new version, only the products on the shelves carry forward; the new version starts with an empty Unplaced list, and the old version keeps its own. When an AI draft (a major reset, or an assortment draft) is approved, the items it could not fit, and any it removed to make room, go on the new version's Unplaced list automatically with the reason. Drafts only write to the list; they never read an older version's list. A **# Unplaced** column is available in the Planograms list (turn it on in the column picker)." },
       { type: "p", text: "**Starting a planogram.** On the New Planogram form, enter the **Number of Sections** and **Section Width** (48 in is a standard 4 ft section), plus the **Height**, **Depth** and **Base**. Tandom builds the sections for you, and the gondola is as wide as its sections: 2 sections of 48 in make a 96 in gondola. The form shows the width it will build. You can add more with **Add Section** (the dashed button after the last section, or in the Planogram Attributes tab), and rename, resize, reorder or delete any section afterwards." },
       { type: "p", text: "Products come from the Product Library and are placed by dragging them onto a fixture. On a shelf, products pack left to right; on a pegboard, drop a product onto an open peg position." },
@@ -471,7 +518,7 @@ const HELP_SECTIONS = [
     id: "multiSelect",
     title: "Multi-Select & Group Move",
     blocks: [
-      { type: "p", text: "Click the **grid** button next to Undo/Redo to turn on **Select multiple**, then drag anywhere in a section to draw a selection box (or hold **Ctrl**, **Cmd** or **Shift** and drag, without turning it on). **Ctrl+click** (or Cmd or Shift+click) on a product adds it to the selection, or takes it out if it is already selected. Anything the box touches gets selected:" },
+      { type: "p", text: "Click the **grid** button next to Undo/Redo to turn on **Select multiple**, then drag anywhere in a section to draw a selection box (or hold **Ctrl**, **Cmd** or **Shift** and drag, without turning it on). **Ctrl+click** (or Cmd or Shift+click) on a product adds it to the selection, or takes it out if it is already selected. The same works on a shelf's bar to select several shelves: then drag any one of the selected shelves up or down and they all move together (a box that touches the shelf bars selects those shelves too). Anything the box touches gets selected:" },
       { type: "ul", items: [
         "Individual products, on any fixture — a shelf or a pegboard.",
         "Whole fixture bars — shelves and pegboards — if the box touches the bar itself.",
@@ -635,6 +682,7 @@ const HELP_SECTIONS = [
     title: "Performance Load",
     blocks: [
       { type: "p", text: "The Performance Load tab imports per-product, per-store sales data (its own Excel template and upload, matched by SKU or UPC) and feeds the sales, margin, and unit-profit figures used by Tandom's analysis tools." },
+      { type: "p", text: "**Retailers and banners.** When **Settings → Retailers → This Tandom serves multiple retailers** is on, each store has a Retailer (a retailer or banner). Three things follow. (1) **Loading:** the template gets an optional **Retailer** column, and the screen has a **Load for** choice. Use them when two retailers use the same Store Number: the row's Retailer (or the one you choose) decides which store the sales go to. A row whose store number or name matches stores at more than one retailer, with no retailer given, is skipped and reported rather than guessed. (2) **Viewing:** the **Store** choice on this tab and on a planogram's Analyze bar lists **All stores (blended)**, **All <retailer> stores** for each retailer, and each single store. A retailer view leaves out rows that have no store. (3) Analysis can already group by retailer." },
     ],
   },
   {
@@ -815,7 +863,8 @@ function getStackDepthProblem(product, placement, products, shelfDepthIn) {
 
 // Auto-stack: how many units high a placement can go under the given headroom, leaving room for its
 // cap (if any). Capped at AUTO_STACK_MAX so a short product under a tall opening doesn't become a tower.
-// Unknown headroom (mounted shelves) leaves the current height alone.
+// Unknown headroom (mounted shelves) leaves the current height alone. A placement's own maxHigh (1 or more) is a ceiling on
+// top of that, so one product can stay at 2 high while the rest of the shelf stacks to the headroom.
 const AUTO_STACK_MAX = 12;
 
 function getAutoStackHigh(product, placement, products, clearanceIn) {
@@ -824,7 +873,8 @@ function getAutoStackHigh(product, placement, products, clearanceIn) {
   const s = getStackDims(product, { ...placement, high: 1 }, products);
   const capIn = s.heightIn - s.unitHIn;
   const fit = Math.floor((clearanceIn - capIn) / s.unitHIn + 1e-6);
-  return Math.min(AUTO_STACK_MAX, Math.max(1, fit));
+  const own = Math.round(Number(placement?.maxHigh));
+  return Math.min(AUTO_STACK_MAX, own >= 1 ? own : AUTO_STACK_MAX, Math.max(1, fit));
 }
 
 
@@ -994,4 +1044,4 @@ function applyResetDraftChanges(sections, changes) {
 }
 
 
-export { ORIENTATIONS, PENDING_LEAD_DAYS, todayISO, addDaysISO, effectivePlanogramStatus, getFamilyMasterId, getFamilyMembers, getPredecessorPlanogram, cloneSectionsWithNewIds, makePlanogramVersion, uid, getAttrByLabel, getLatestWeekEnding, getCutoffISO, aggregateProductPerformanceRange, IMPACT_METRICS, rollupImpactRows, IMPACT_DIMENSIONS, rollupResetImpact, getPlacementSpaceIn, DOS_EXCESS_FACTOR, getDosTargetDays, getDaysOfSupply, getCasePackFill, DEFAULT_RESET_THRESHOLDS, getResetThreshold, HELP_SECTIONS, getEffectiveDims, getOrientedFaceDims, getStackConfig, getStackDims, getShelfClearanceIn, getStackHeightProblem, getStackDepthProblem, AUTO_STACK_MAX, getAutoStackHigh, placedProductIds, unplacedFromDraft, refitAutoStacks, layoutFixtureBoxes, applyResetDraftChanges };
+export { ORIENTATIONS, PENDING_LEAD_DAYS, todayISO, addDaysISO, effectivePlanogramStatus, getFamilyMasterId, getFamilyMembers, getPredecessorPlanogram, cloneSectionsWithNewIds, makePlanogramVersion, uid, getAttrByLabel, makeStoreMatcher, storeScopeFilter, storeMatchesScope, storeScopeLabel, getLatestWeekEnding, getCutoffISO, aggregateProductPerformanceRange, IMPACT_METRICS, rollupImpactRows, IMPACT_DIMENSIONS, rollupResetImpact, getPlacementSpaceIn, DOS_EXCESS_FACTOR, getDosTargetDays, getDaysOfSupply, getCasePackFill, DEFAULT_RESET_THRESHOLDS, getResetThreshold, HELP_SECTIONS, getEffectiveDims, getOrientedFaceDims, getStackConfig, getStackDims, getShelfClearanceIn, getStackHeightProblem, getStackDepthProblem, AUTO_STACK_MAX, getAutoStackHigh, placedProductIds, unplacedFromDraft, refitAutoStacks, layoutFixtureBoxes, applyResetDraftChanges };

@@ -1497,13 +1497,14 @@ function toISODate(v) {
 
 function downloadPerformanceTemplate(primaryKeyField, format = "xlsx") {
   const keyLabel = primaryKeyField === "upc" ? "UPC" : "SKU";
-  const headers = ["Store Name", "Store Number", "Product Name", keyLabel, "Week Ending (YYYY-MM-DD)", "Unit Cost", "Retail Price", "Units Sold"];
+  const headers = [...(multiRetailerOn ? ["Retailer"] : []), "Store Name", "Store Number", "Product Name", keyLabel, "Week Ending (YYYY-MM-DD)", "Unit Cost", "Retail Price", "Units Sold"];
   const ws = XLSX.utils.aoa_to_sheet([headers]);
   ws["!cols"] = headers.map((h) => ({ wch: Math.max(16, h.length + 2) }));
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, "Performance");
   const instrRows = [
     ["Field", "Notes"],
+    ...(multiRetailerOn ? [["Retailer", "Optional. The retailer or banner the store belongs to, as in your Store Library. Needed when two retailers use the same Store Number; leave blank if you pick the retailer on the screen when you load, or if you have only one"]] : []),
     ["Store Name", "Must match a store in your Store Library (or leave blank if Store Number is filled in)"],
     ["Store Number", "Preferred match key — used instead of Store Name when present"],
     ["Product Name", `Must match a product in your library (or leave blank if ${keyLabel} is filled in)`],
@@ -1532,7 +1533,48 @@ function downloadPerformanceTemplate(primaryKeyField, format = "xlsx") {
   XLSX.writeFile(wb, "performance_import_template.xlsx");
 }
 
-function parsePerformanceWorkbook(file, products, stores, productSchema, primaryKeyField) {
+// Which store a performance row belongs to. With several retailers (banners) in one Tandom two of them can both have a
+// "Store 101", so a store number alone is not enough: a row's Retailer cell (or the retailer chosen for the whole load) narrows
+// the match to that retailer's stores. With no retailer given, a number or name that more than one store has is ambiguous and is
+// reported, never guessed. Returns a store id, null (no such store) or "ambiguous".
+function makeStoreMatcher(stores, defaultRetailer = "") {
+  const norm = (x) => String(x ?? "").trim().toLowerCase();
+  const all = (stores || []).filter((s) => s && s.id);
+  return (storeNum, storeName, retailerCell = "") => {
+    const retailer = norm(retailerCell) || norm(defaultRetailer);
+    const pool = retailer ? all.filter((s) => norm(s.retailer) === retailer) : all;
+    const pick = (test) => { const hits = pool.filter(test); return hits.length === 1 ? hits[0].id : hits.length > 1 ? "ambiguous" : null; };
+    const num = norm(storeNum), name = norm(storeName);
+    const byNum = num ? pick((s) => s.storeNumber && norm(s.storeNumber) === num) : null;
+    if (byNum) return byNum;
+    const byName = name ? pick((s) => norm(s.name) === name) : null;
+    if (byName) return byName;
+    return byNum === "ambiguous" || byName === "ambiguous" ? "ambiguous" : null;
+  };
+}
+
+// A store scope for performance views: "blended" (everyone), "r:<retailer>" (every store of one retailer or banner) or a store id.
+// storeScopeFilter turns it into what the aggregate functions take: null, a Set of store ids, or one store id.
+function storeScopeFilter(scope, stores) {
+  if (!scope || scope === "blended") return null;
+  if (String(scope).startsWith("r:")) {
+    const name = String(scope).slice(2).trim().toLowerCase();
+    return new Set((stores || []).filter((s) => String(s.retailer || "").trim().toLowerCase() === name).map((s) => s.id));
+  }
+  return scope;
+}
+function storeMatchesScope(recordStoreId, filter) {
+  if (!filter) return true;
+  if (typeof filter === "string") return recordStoreId === filter;
+  return filter.has(recordStoreId); // a retailer scope leaves out rows with no store attribution
+}
+function storeScopeLabel(scope, stores) {
+  if (!scope || scope === "blended") return "All stores (blended)";
+  if (String(scope).startsWith("r:")) return `All ${String(scope).slice(2)} stores`;
+  return (stores || []).find((x) => x.id === scope)?.name || "Store";
+}
+
+function parsePerformanceWorkbook(file, products, stores, productSchema, primaryKeyField, defaultRetailer = "") {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = (e) => {
@@ -1565,12 +1607,8 @@ function parsePerformanceWorkbook(file, products, stores, productSchema, primary
           byName[normName(p.name)] = p.id;
         });
 
-        const storeByNumber = {};
-        const storeByName = {};
-        (stores || []).forEach((s) => {
-          if (s.storeNumber) storeByNumber[s.storeNumber.trim().toLowerCase()] = s.id;
-          storeByName[s.name.trim().toLowerCase()] = s.id;
-        });
+        const matchStore = makeStoreMatcher(stores, defaultRetailer);
+        let ambiguousStoreRows = 0;
 
         const grouped = {}; // productId -> [{weekEnding, unitCost, price, units, storeId}]
         let matchedRows = 0;
@@ -1596,7 +1634,8 @@ function parsePerformanceWorkbook(file, products, stores, productSchema, primary
           const storeName = String(r["Store Name"] || "").trim().toLowerCase();
           let storeId = "";
           if (storeNum || storeName) {
-            storeId = (storeNum && storeByNumber[storeNum]) || (storeName && storeByName[storeName]) || null;
+            storeId = matchStore(storeNum, storeName, r["Retailer"]);
+            if (storeId === "ambiguous") { ambiguousStoreRows++; unmatchedStoreRows++; return; }
             if (storeId === null) { unmatchedStoreRows++; return; }
           }
 
@@ -1612,7 +1651,7 @@ function parsePerformanceWorkbook(file, products, stores, productSchema, primary
           matchedRows++;
         });
 
-        resolve({ grouped, matchedRows, unmatchedRows, unmatchedStoreRows, upcReport, totalRows: rows.length, unmatchedList: [...unmatchedWhy.entries()].map(([label, e]) => ({ label, ...e })).sort((x, y) => y.rows - x.rows) });
+        resolve({ grouped, matchedRows, unmatchedRows, unmatchedStoreRows, ambiguousStoreRows, upcReport, totalRows: rows.length, unmatchedList: [...unmatchedWhy.entries()].map(([label, e]) => ({ label, ...e })).sort((x, y) => y.rows - x.rows) });
       } catch (err) {
         reject(err);
       }
@@ -1652,7 +1691,7 @@ function countAvailableWeeks(performanceMap, storeId) {
   const weeks = new Set();
   Object.values(performanceMap).forEach((records) => {
     (records || []).forEach((r) => {
-      if (storeId && r.storeId !== storeId) return;
+      if (storeId && !storeMatchesScope(r.storeId, storeId)) return;
       weeks.add(r.weekEnding);
     });
   });
@@ -1664,7 +1703,7 @@ function countAvailableWeeks(performanceMap, storeId) {
 function aggregateProductPerformance(productId, performanceMap, cutoffISO, storeId) {
   const records = performanceMap[productId] || [];
   let inWindow = cutoffISO ? records.filter((r) => r.weekEnding >= cutoffISO) : records;
-  if (storeId) inWindow = inWindow.filter((r) => r.storeId === storeId);
+  if (storeId) inWindow = inWindow.filter((r) => storeMatchesScope(r.storeId, storeId));
   if (inWindow.length === 0) return null;
   const totalUnits = inWindow.reduce((s, r) => s + (r.units || 0), 0);
   // Total Revenue = Unit Price × Unit Movement
@@ -1693,7 +1732,7 @@ function aggregateProductPerformance(productId, performanceMap, cutoffISO, store
 function aggregateProductPerformanceRange(productId, performanceMap, startISO, endISO, storeId) {
   const records = performanceMap[productId] || [];
   let inWindow = records.filter((r) => (!startISO || r.weekEnding >= startISO) && (!endISO || r.weekEnding <= endISO));
-  if (storeId) inWindow = inWindow.filter((r) => r.storeId === storeId);
+  if (storeId) inWindow = inWindow.filter((r) => storeMatchesScope(r.storeId, storeId));
   if (inWindow.length === 0) return { totalUnits: 0, totalSales: 0, totalCost: 0, grossProfit: 0, weeksOfData: 0 };
   const totalUnits = inWindow.reduce((s, r) => s + (r.units || 0), 0);
   const totalSales = inWindow.reduce((s, r) => s + (r.units || 0) * (r.price || 0), 0);
@@ -3981,6 +4020,26 @@ function AnalysisModule({ products, planograms, stores, performance, productSche
   );
 }
 
+// One select for the performance scope: all stores blended, every store of one retailer (banner), or a single store.
+// The Retailer group only appears once Settings, Retailers is on and the stores have retailers.
+function StoreScopeSelect({ value, onChange, stores, className = "text-xs rounded-md border border-slate-300 px-2 py-1" }) {
+  const multiRetailer = useMultiRetailer();
+  const retailers = React.useMemo(() => (multiRetailer ? [...new Set((stores || []).map((s) => (s.retailer || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b)) : []), [stores, multiRetailer]);
+  return (
+    <select className={className} value={value} onChange={(e) => onChange(e.target.value)} data-testid="store-scope-select" aria-label="Store or retailer">
+      <option value="blended">All stores (blended)</option>
+      {retailers.length > 0 && (
+        <optgroup label="Retailer / banner">
+          {retailers.map((rt) => <option key={"r:" + rt} value={"r:" + rt}>All {rt} stores</option>)}
+        </optgroup>
+      )}
+      <optgroup label="Single store">
+        {(stores || []).map((s) => <option key={s.id} value={s.id}>{s.name}{s.storeNumber ? ` (#${s.storeNumber})` : ""}{multiRetailer && s.retailer ? ` · ${s.retailer}` : ""}</option>)}
+      </optgroup>
+    </select>
+  );
+}
+
 function PerformanceModule({ products, performance, stores, productSchema, primaryKeyField, onSaveProductPerformance, onDeleteProductPerformance, onClearAllPerformance }) {
   const [confirmingClear, setConfirmingClear] = useState(false);
   const [importStatus, setImportStatus] = useState(null);
@@ -3994,12 +4053,15 @@ function PerformanceModule({ products, performance, stores, productSchema, prima
   const [weeks, setWeeks] = useState(13);
   const [sortKey, setSortKey] = useState("totalSales");
   const [sortDir, setSortDir] = useState("desc"); // asc | desc — toggles when the same column is clicked again
-  const [storeFilter, setStoreFilter] = useState("blended"); // "blended" | storeId
+  const [storeFilter, setStoreFilter] = useState("blended"); // "blended" | "r:<retailer>" | storeId
+  const multiRetailer = useMultiRetailer();
+  const [loadRetailer, setLoadRetailer] = useState(""); // the retailer a file is loaded for ("" = the file names it, or there is only one)
+  const loadRetailers = React.useMemo(() => (multiRetailer ? [...new Set((stores || []).map((s) => (s.retailer || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b)) : []), [stores, multiRetailer]);
   const fileInputRef = useRef(null);
 
   const latestISO = getLatestWeekEnding(performance);
   const cutoffISO = getCutoffISO(latestISO, weeks);
-  const activeStoreId = storeFilter === "blended" ? null : storeFilter;
+  const activeStoreId = React.useMemo(() => storeScopeFilter(storeFilter, stores), [storeFilter, stores]);
   const availableWeeks = countAvailableWeeks(performance, activeStoreId);
 
   // which stores actually have performance data loaded, for the filter dropdown
@@ -4031,7 +4093,7 @@ function PerformanceModule({ products, performance, stores, productSchema, prima
     if (!file) return;
     setImporting(true); setImportStatus(null); setImportProgress({ current: 0, total: 0, phase: "reading" });
     try {
-      const { grouped, matchedRows, unmatchedRows, unmatchedStoreRows, unmatchedList, upcReport } = await parsePerformanceWorkbook(file, products, stores, productSchema, primaryKeyField);
+      const { grouped, matchedRows, unmatchedRows, unmatchedStoreRows, ambiguousStoreRows, unmatchedList, upcReport } = await parsePerformanceWorkbook(file, products, stores, productSchema, primaryKeyField, loadRetailer);
       const productIds = Object.keys(grouped);
       if (productIds.length === 0) {
         const reason = unmatchedStoreRows > 0 && unmatchedRows === 0
@@ -4049,7 +4111,7 @@ function PerformanceModule({ products, performance, stores, productSchema, prima
         }
         const parts = [];
         if (unmatchedRows > 0) parts.push(`${unmatchedRows} row${unmatchedRows !== 1 ? "s" : ""} skipped — no matching product or missing date${unmatchedList && unmatchedList.length ? ` (${unmatchedList.slice(0, 4).map((u) => `${u.label}: ${u.rows} rows, ${u.why}`).join("; ")}${unmatchedList.length > 4 ? `; and ${unmatchedList.length - 4} more` : ""})` : ""}`);
-        if (unmatchedStoreRows > 0) parts.push(`${unmatchedStoreRows} row${unmatchedStoreRows !== 1 ? "s" : ""} skipped — no matching store`);
+        if (unmatchedStoreRows > 0) parts.push(`${unmatchedStoreRows} row${unmatchedStoreRows !== 1 ? "s" : ""} skipped — no matching store${ambiguousStoreRows ? ` (${ambiguousStoreRows} of them match stores at more than one retailer: add a Retailer column or choose a retailer before uploading)` : ""}`);
         if (upcReport && upcReport.counts.repaired + upcReport.counts.ambiguous > 0) parts.push(`UPC check: ${upcReport.counts.repaired} code${upcReport.counts.repaired !== 1 ? "s" : ""} repaired${upcReport.counts.ambiguous ? `, ${upcReport.counts.ambiguous} could be read two ways (both tried; set Settings → UPC format to remove the doubt)` : ""}`);
         setImportStatus({
           type: "ok",
@@ -4129,6 +4191,15 @@ function PerformanceModule({ products, performance, stores, productSchema, prima
               </div>
             )}
           </div>
+          {loadRetailers.length > 0 && (
+            <label className="text-xs text-slate-600 flex items-center gap-1" title="Which retailer or banner the file's stores belong to. Choose one when store numbers repeat across retailers; leave it on 'Per file' if the file has a Retailer column.">
+              Load for
+              <select className="text-xs rounded-md border border-slate-300 px-1.5 py-1" value={loadRetailer} onChange={(e) => setLoadRetailer(e.target.value)} data-testid="load-retailer-select">
+                <option value="">Per file (Retailer column)</option>
+                {loadRetailers.map((rt) => <option key={rt} value={rt}>{rt}</option>)}
+              </select>
+            </label>
+          )}
           <button className={btnGhost} disabled={importing} onClick={() => fileInputRef.current && fileInputRef.current.click()}>
             <Upload size={14} />
             {importing ? (importProgress?.phase === "importing" ? `Loading ${importProgress.current}/${importProgress.total}…` : "Reading file…") : "Upload Performance Data"}
@@ -4163,7 +4234,7 @@ function PerformanceModule({ products, performance, stores, productSchema, prima
           <span>Clear all performance data for {Object.keys(performance).length} product{Object.keys(performance).length !== 1 ? "s" : ""}? This can't be undone.</span>
           <div className="flex items-center gap-2 shrink-0">
             <button className={btnGhost} onClick={() => setConfirmingClear(false)}>Cancel</button>
-            <button className={btnDanger} onClick={() => { onClearAllPerformance(); setConfirmingClear(false); }}>Clear All</button>
+            <button className={btnDanger} onClick={() => { onClearAllPerformance(); setConfirmingClear(false); setImportStatus(null); setImportProgress(null); }}>Clear All</button>
           </div>
         </div>
       )}
@@ -4215,10 +4286,7 @@ function PerformanceModule({ products, performance, stores, productSchema, prima
               })}
               {latestISO && <span className="text-xs text-slate-400 ml-2 mr-1">through {latestISO}</span>}
               <span className="text-xs font-semibold text-slate-500 ml-2 mr-1 flex items-center gap-1"><Store size={12} /> Store:</span>
-              <select className="text-xs rounded-md border border-slate-300 px-2 py-1" value={storeFilter} onChange={(e) => setStoreFilter(e.target.value)}>
-                <option value="blended">All stores (blended)</option>
-                {storesWithData.map((s) => <option key={s.id} value={s.id}>{s.name}{s.storeNumber ? ` (#${s.storeNumber})` : ""}</option>)}
-              </select>
+              <StoreScopeSelect value={storeFilter} onChange={setStoreFilter} stores={storesWithData} />
             </div>
             <div className="flex items-center gap-4 text-xs text-slate-600">
               <span><span className="font-semibold">{totals.totalUnits.toLocaleString()}</span> units</span>
@@ -4454,6 +4522,8 @@ const HELP_SECTIONS = [
     title: "Planogram Editor Basics",
     blocks: [
       { type: "p", text: "A planogram is organized into **sections**, each holding a vertical stack of **fixtures** — Shelf, Pegboard, Hook Rail, Basket, or Divider Bar — snapped to 1-inch notches. Drag a fixture from the library into a section to add it, and drag it up or down to reslot it to a new notch position. A fixture that is deeper than the planogram can't be added: the Add Fixture box says the shelf selected will not fit in the planogram dimensions and disables Add until you pick a shallower fixture or increase the planogram's depth. To delete a selected fixture or product, use the **trash can** at the top of the right-hand panel (the Remove button at the bottom does the same)." },
+      { type: "p", text: "**Stacking.** In the product panel, Facings has **Wide**, **High** and **Deep**. Tick **Stack automatically to the available height** and High follows the room under the shelf above. To keep one product lower than the shelf allows, set **Max high** under it (for example 2): that product stops at 2 high while the others on the shelf still stack to the available height. \"No limit\" means the shelf height alone decides. Auto-stacked products re-fit as you drag a shelf, so you see the stacks grow and shrink before you let go. The **Auto-stack this shelf** button turns auto-stacking on for every product on the shelf and keeps each product's own Max high." },
+      { type: "p", text: "**Facing Alignment** (Left, Spread, Right) is set per shelf in the Fixture panel. Shelves that are **joined** lay their products out as one continuous run, so the alignment applies across the whole joined width: Spread distributes the products evenly over all the joined shelves together, and Right pushes them to the far end of the last shelf. Choosing an alignment on one joined shelf sets it for every shelf in the join." },
       { type: "p", text: "**Unplaced products.** A product that was on the planogram but didn't make the final cut can be kept in the planogram's **Unplaced** list instead of vanishing. Select the product on the shelf and choose **Move to unplaced** (the Remove button deletes it for good). Open the **Unplaced** tab in the Product Library panel to see the list with the date and reason, drag an item onto a shelf to place it (it leaves the list), or click the X to drop it from the list. Unplaced products use no space and count in no sales, space or performance figures. When you create a new version, only the products on the shelves carry forward; the new version starts with an empty Unplaced list, and the old version keeps its own. When an AI draft (a major reset, or an assortment draft) is approved, the items it could not fit, and any it removed to make room, go on the new version's Unplaced list automatically with the reason. Drafts only write to the list; they never read an older version's list. A **# Unplaced** column is available in the Planograms list (turn it on in the column picker)." },
       { type: "p", text: "**Starting a planogram.** On the New Planogram form, enter the **Number of Sections** and **Section Width** (48 in is a standard 4 ft section), plus the **Height**, **Depth** and **Base**. Tandom builds the sections for you, and the gondola is as wide as its sections: 2 sections of 48 in make a 96 in gondola. The form shows the width it will build. You can add more with **Add Section** (the dashed button after the last section, or in the Planogram Attributes tab), and rename, resize, reorder or delete any section afterwards." },
       { type: "p", text: "Products come from the Product Library and are placed by dragging them onto a fixture. On a shelf, products pack left to right; on a pegboard, drop a product onto an open peg position." },
@@ -4464,7 +4534,7 @@ const HELP_SECTIONS = [
     id: "multiSelect",
     title: "Multi-Select & Group Move",
     blocks: [
-      { type: "p", text: "Click the **grid** button next to Undo/Redo to turn on **Select multiple**, then drag anywhere in a section to draw a selection box (or hold **Ctrl**, **Cmd** or **Shift** and drag, without turning it on). **Ctrl+click** (or Cmd or Shift+click) on a product adds it to the selection, or takes it out if it is already selected. Anything the box touches gets selected:" },
+      { type: "p", text: "Click the **grid** button next to Undo/Redo to turn on **Select multiple**, then drag anywhere in a section to draw a selection box (or hold **Ctrl**, **Cmd** or **Shift** and drag, without turning it on). **Ctrl+click** (or Cmd or Shift+click) on a product adds it to the selection, or takes it out if it is already selected. The same works on a shelf's bar to select several shelves: then drag any one of the selected shelves up or down and they all move together (a box that touches the shelf bars selects those shelves too). Anything the box touches gets selected:" },
       { type: "ul", items: [
         "Individual products, on any fixture — a shelf or a pegboard.",
         "Whole fixture bars — shelves and pegboards — if the box touches the bar itself.",
@@ -4628,6 +4698,7 @@ const HELP_SECTIONS = [
     title: "Performance Load",
     blocks: [
       { type: "p", text: "The Performance Load tab imports per-product, per-store sales data (its own Excel template and upload, matched by SKU or UPC) and feeds the sales, margin, and unit-profit figures used by Tandom's analysis tools." },
+      { type: "p", text: "**Retailers and banners.** When **Settings → Retailers → This Tandom serves multiple retailers** is on, each store has a Retailer (a retailer or banner). Three things follow. (1) **Loading:** the template gets an optional **Retailer** column, and the screen has a **Load for** choice. Use them when two retailers use the same Store Number: the row's Retailer (or the one you choose) decides which store the sales go to. A row whose store number or name matches stores at more than one retailer, with no retailer given, is skipped and reported rather than guessed. (2) **Viewing:** the **Store** choice on this tab and on a planogram's Analyze bar lists **All stores (blended)**, **All <retailer> stores** for each retailer, and each single store. A retailer view leaves out rows that have no store. (3) Analysis can already group by retailer." },
     ],
   },
   {
@@ -6521,7 +6592,8 @@ function getStackDepthProblem(product, placement, products, shelfDepthIn) {
 
 // Auto-stack: how many units high a placement can go under the given headroom, leaving room for its
 // cap (if any). Capped at AUTO_STACK_MAX so a short product under a tall opening doesn't become a tower.
-// Unknown headroom (mounted shelves) leaves the current height alone.
+// Unknown headroom (mounted shelves) leaves the current height alone. A placement's own maxHigh (1 or more) is a ceiling on
+// top of that, so one product can stay at 2 high while the rest of the shelf stacks to the headroom.
 const AUTO_STACK_MAX = 12;
 function getAutoStackHigh(product, placement, products, clearanceIn) {
   const current = Math.max(1, Math.round(Number(placement?.high) || 1));
@@ -6529,7 +6601,8 @@ function getAutoStackHigh(product, placement, products, clearanceIn) {
   const s = getStackDims(product, { ...placement, high: 1 }, products);
   const capIn = s.heightIn - s.unitHIn;
   const fit = Math.floor((clearanceIn - capIn) / s.unitHIn + 1e-6);
-  return Math.min(AUTO_STACK_MAX, Math.max(1, fit));
+  const own = Math.round(Number(placement?.maxHigh));
+  return Math.min(AUTO_STACK_MAX, own >= 1 ? own : AUTO_STACK_MAX, Math.max(1, fit));
 }
 
 // Re-fits every placement marked autoStack to the headroom its shelf has right now, so stacks grow and
@@ -7136,22 +7209,30 @@ function computeJoinedGroupLayouts(planogram, fixtures, products) {
       (m.fx.placements || []).forEach((pl) => {
         const prod = products.find((p) => p.id === pl.productId);
         if (!prod) return;
+        const effectiveDims = getEffectiveDims(prod, pl);
         const rotated = pl.rotation === 90 || pl.rotation === 270;
-        const nominalW = (rotated ? prod.dims.h : prod.dims.w) || 1;
+        const nominalW = (rotated ? effectiveDims.h : effectiveDims.w) || 1;
         const squeeze = prod.squeezeFactor ?? 1;
         const w = nominalW * squeeze;
         const overhangIn = prod.overhangIn || 0;
         const stack = getStackDims(prod, pl, products);
-        for (let i = 0; i < (pl.facings || 1); i++) items.push({ placement: pl, product: prod, wIn: w, overhangIn, stack });
+        for (let i = 0; i < (pl.facings || 1); i++) items.push({ placement: pl, product: prod, wIn: w, overhangIn, effectiveDims, stack });
       });
     });
 
-    let cursor = 0;
+    // The group lays out as ONE run, so the alignment (Left / Spread / Right) applies across the whole joined width,
+    // not shelf by shelf. Choosing an alignment on a joined shelf sets it on every shelf in the group; if members ever
+    // disagree (older data), Spread wins, then Right.
+    const aligns = members.map((m) => m.fx.alignment || "left");
+    const alignment = aligns.includes("spread") ? "spread" : aligns.includes("right") ? "right" : "left";
+    const contentWidth = items.reduce((sum, it) => sum + it.wIn, 0);
+    const gap = alignment === "spread" && items.length > 1 && contentWidth < totalWidth ? (totalWidth - contentWidth) / (items.length - 1) : 0;
+    let cursor = alignment === "right" ? Math.max(0, totalWidth - contentWidth) : 0;
     const globalBoxes = items.map((it) => {
       // only the group's very last facing's own overhang tolerance matters here, since that's
       // the one actually sitting at the combined run's far edge
-      const box = { placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: cursor + it.wIn > totalWidth + it.overhangIn, stack: it.stack };
-      cursor += it.wIn;
+      const box = { placement: it.placement, product: it.product, xIn: cursor, wIn: it.wIn, overflow: cursor + it.wIn > totalWidth + it.overhangIn, effectiveDims: it.effectiveDims, stack: it.stack };
+      cursor += it.wIn + gap;
       return box;
     });
 
@@ -7342,7 +7423,7 @@ function ProductBox({ box, scale, selected, groupSelected, onSelect, metrics, sc
 
 function FixtureBar({
   fx, fixtureDef, products, scale, base, maxNotchY, selected, sectionId, readOnly, joinedBoxes, capacityWarningsEnabled, hideImages, highlightField, zoomLevel, clearanceIn,
-  onSelectFixture, selectedPlacementId, onSelectPlacement, onDragCommit, onDropProduct, onMovePlacement,
+  onSelectFixture, selectedPlacementId, onSelectPlacement, onDragCommit, onLiveNotch, onDropProduct, onMovePlacement,
   performance, cutoffISO, storeId, schema, overlaySettings,
   // only passed for a top-level (unmounted) fixture — lets dragging this bar onto a pegboard panel
   // mount it there instead of just moving it up/down in its own section (see handleUp below)
@@ -7390,6 +7471,7 @@ function FixtureBar({
     const newNotch = clamp(d.startNotch + deltaIn, 0, maxNotchY);
     d.currentNotch = newNotch;
     setLiveNotchY(newNotch);
+    if (onLiveNotch && !groupSelected && d.moved) onLiveNotch(newNotch);
   };
 
   const handleUp = (e) => {
@@ -7400,6 +7482,7 @@ function FixtureBar({
     document.body.style.userSelect = "";
     setDragging(false);
     dragRef.current = null;
+    if (onLiveNotch) onLiveNotch(null);
     if (d) {
       if (d.moved) {
         // released over a pegboard panel? mount this fixture there (cosmetics-wall pattern: a
@@ -7556,6 +7639,7 @@ function FixtureBar({
         onDragOver={readOnly ? undefined : handleDragOver}
         onDragLeave={readOnly ? undefined : handleDragLeave}
         onDrop={readOnly ? undefined : handleDrop}
+        data-fixture-bar-id={fx.id}
         className={`absolute select-none ${readOnly ? "" : dragging ? "cursor-grabbing" : "cursor-grab"} ${barRingCls}`}
         style={{
           left: fx.xOffset * scale,
@@ -7984,11 +8068,20 @@ function PegboardPanel({
 }
 
 function SectionColumn({
-  section, index, total, planogram, fixtures, products, scale, readOnly, joinedLayouts, capacityWarningsEnabled, hideImages, highlightField, zoomLevel, active, onActivate,
+  section: sectionProp, index, total, planogram, fixtures, products, scale, readOnly, joinedLayouts, capacityWarningsEnabled, hideImages, highlightField, zoomLevel, active, onActivate,
   onDragFixture, onDragFixtureGroup, onDropProductOnFixture, onMountFixture, onMovePlacement, onMoveGroup, onMoveGroupToFixture,
   selectedFixtureId, onSelectFixture, selectedPlacementId, onSelectPlacement, onDeselectAll,
   performance, cutoffISO, storeId, schema, overlaySettings, onGroupSelection, clearSignal,
 }) {
+  // While a shelf is being dragged, show every shelf as it will look when dropped: the dragged shelf at its live position and the
+  // auto-stacked products on all shelves re-fitted to the new headroom, so stacks grow and shrink as you move it, not just on release.
+  const [liveDrag, setLiveDrag] = useState(null);
+  const section = React.useMemo(() => {
+    if (!liveDrag) return sectionProp;
+    const moved = { ...sectionProp, fixtures: sectionProp.fixtures.map((f) => (f.id === liveDrag.fxId ? { ...f, notchY: liveDrag.notchY } : f)) };
+    const refit = refitAutoStacks({ ...planogram, sections: [moved] }, fixtures, products).sections[0];
+    return refit === moved ? moved : { ...moved, fixtures: refit.fixtures };
+  }, [sectionProp, liveDrag, planogram, fixtures, products]);
   const heightPx = planogram.dims.h * scale;
   // section-wide rubberband multi-select: Ctrl/Cmd+drag over empty space, a shelf, or the
   // pegboard lassos whatever it touches — whole fixtures (by their bar) for a group reposition,
@@ -8126,6 +8219,14 @@ function SectionColumn({
         onClickCapture={readOnly ? undefined : (e) => {
           // Ctrl/Cmd/Shift+click adds a product to (or takes it out of) the selection, without drawing a box
           if (!(e.ctrlKey || e.metaKey || e.shiftKey) || Date.now() - lastLassoAt < 400) return;
+          // a shelf's own bar: add the whole shelf to (or take it out of) the group of shelves that move together
+          const barEl = e.target.closest && e.target.closest("[data-fixture-bar-id]");
+          const barId = barEl && barEl.getAttribute("data-fixture-bar-id");
+          if (barId && section.fixtures.some((f) => f.id === barId && !f.mountedOnId)) {
+            e.stopPropagation(); e.preventDefault();
+            setGroupSelectedFixtureIds((prev) => { const n = new Set(prev); if (n.has(barId)) n.delete(barId); else n.add(barId); return n; });
+            return;
+          }
           const el = e.target.closest && e.target.closest("[data-placement-id]");
           const pid = el && el.getAttribute("data-placement-id");
           const fx = pid && section.fixtures.find((f) => (f.placements || []).some((pl) => pl.id === pid));
@@ -8243,6 +8344,7 @@ function SectionColumn({
               groupSelectedItems={groupSelectedItems}
               onClearGroupSelection={clearGroupSelection}
               onMoveGroupToFixture={onMoveGroupToFixture}
+              onLiveNotch={(n) => setLiveDrag(n === null ? null : { fxId: fx.id, notchY: n })}
               onDropProduct={(productId, insertIndex) => onDropProductOnFixture(fx.id, productId, insertIndex)}
               onMovePlacement={onMovePlacement}
               performance={performance}
@@ -8522,9 +8624,19 @@ function PlacementInspector({ placement, product, metrics, capFocus, onSelectBas
           {!isPegboard && (placement.autoStack ? (
             <div className="flex items-center justify-between">
               <span className="text-xs text-slate-600">High</span>
-              <span className="text-xs font-mono text-slate-700">{high} <span className="text-slate-400 font-sans">(auto)</span></span>
+              <span className="text-xs font-mono text-slate-700">{high} <span className="text-slate-400 font-sans">(auto{placement.maxHigh >= 1 ? `, max ${placement.maxHigh}` : ""})</span></span>
             </div>
           ) : stepper("High", high, (n) => ({ high: n > 1 ? n : undefined }), 1))}
+          {!isPegboard && placement.autoStack && (
+            <div className="flex items-center justify-between" data-testid="max-high-row">
+              <span className="text-xs text-slate-600" title="Auto-stacking will not go higher than this for this product, even if the shelf has the room">Max high</span>
+              <div className="flex items-center gap-2">
+                <button className={btnIcon} disabled={!(placement.maxHigh >= 1)} data-testid="max-high-minus" onClick={() => { const n = (placement.maxHigh || 0) - 1; const { maxHigh, ...rest } = placement; onChange(n >= 1 ? { ...rest, maxHigh: n } : rest); }}><Minus size={13} /></button>
+                <span className="w-14 text-center font-mono text-sm" data-testid="max-high-value">{placement.maxHigh >= 1 ? placement.maxHigh : <span className="text-slate-400 font-sans text-xs">no limit</span>}</span>
+                <button className={btnIcon} data-testid="max-high-plus" onClick={() => onChange({ ...placement, maxHigh: Math.min(AUTO_STACK_MAX, (placement.maxHigh || 0) + 1) })}><Plus size={13} /></button>
+              </div>
+            </div>
+          )}
           {!isPegboard && stepper("Deep", deep, (n) => ({ deep: n > 1 ? n : undefined }), 1)}
         </div>
         {!isPegboard && (
@@ -10250,7 +10362,7 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
 
   const latestISO = getLatestWeekEnding(performance);
   const cutoffISO = getCutoffISO(latestISO, analysisWeeks);
-  const activeStoreId = analysisStoreId === "blended" ? null : analysisStoreId;
+  const activeStoreId = React.useMemo(() => storeScopeFilter(analysisStoreId, stores), [analysisStoreId, stores]);
   const availableWeeks = countAvailableWeeks(performance, activeStoreId);
   const setAnalysisWeeksAndSave = (w) => { setAnalysisWeeks(w); onUpdate({ ...planogram, analysisPeriodWeeks: w }); };
   const setAnalysisStoreIdAndSave = (id) => { setAnalysisStoreId(id); onUpdate({ ...planogram, analysisStoreId: id }); };
@@ -10318,6 +10430,10 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
       )
     );
     setSelectedFixtureId(null);
+  };
+  // Facing alignment (Left / Spread / Right). On a joined shelf it applies to every shelf in the join group, since they lay out as one run.
+  const setFixtureAlignment = (fx, alignment) => {
+    mutateSections((secs) => secs.map((sec) => ({ ...sec, fixtures: sec.fixtures.map((f) => (f.id === fx.id || (fx.groupId && f.groupId === fx.groupId) ? { ...f, alignment } : f)) })));
   };
   const updateFixtureInst = (sectionId, fxId, patch) => {
     mutateSections((secs) =>
@@ -10962,10 +11078,7 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
               })}
               {latestISO && <span className="text-xs text-slate-400 ml-1">through {latestISO}</span>}
               <span className="text-xs font-semibold text-slate-500 ml-2 mr-1 flex items-center gap-1"><Store size={12} /> Store:</span>
-              <select className="text-xs rounded-md border border-slate-300 px-2 py-1" value={analysisStoreId} onChange={(e) => setAnalysisStoreIdAndSave(e.target.value)}>
-                <option value="blended">All stores (blended)</option>
-                {analysisStoreOptions.map((s) => <option key={s.id} value={s.id}>{s.name}{s.storeNumber ? ` (#${s.storeNumber})` : ""}</option>)}
-              </select>
+              <StoreScopeSelect value={analysisStoreId} onChange={setAnalysisStoreIdAndSave} stores={analysisStoreOptions} />
               <button
                 onClick={() => setOverlayPanelOpen((o) => !o)}
                 className={`text-xs font-medium flex items-center gap-1.5 rounded-full px-2.5 py-1 border ml-2 ${overlaySettings.mode !== "off" ? "border-emerald-300 bg-emerald-50 text-emerald-700" : "border-slate-300 text-slate-600 hover:bg-slate-50"}`}
@@ -11105,7 +11218,7 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
               <div className={`inline-flex items-center gap-1.5 text-[11px] font-semibold rounded-full px-2.5 py-1 ${latestISO ? "bg-amber-100 text-amber-800 border border-amber-200" : "bg-slate-100 text-slate-400 border border-slate-200"}`}>
                 <TrendingUp size={12} />
                 {latestISO ? (
-                  <>Performance window: last {analysisWeeks} weeks (through {latestISO}) · {activeStoreId ? (stores.find((s) => s.id === activeStoreId)?.name || "Store") : "All stores (blended)"}</>
+                  <>Performance window: last {analysisWeeks} weeks (through {latestISO}) · {storeScopeLabel(analysisStoreId, stores)}</>
                 ) : "No performance data loaded"}
               </div>
               <div className="flex items-center gap-1.5 shrink-0 no-print">
@@ -11302,19 +11415,19 @@ function PlanogramEditor({ planogram, products, fixtures, performance, productSc
                 <label className={labelCls}>Facing Alignment</label>
                 <div className="grid grid-cols-3 gap-1.5">
                   <button
-                    onClick={() => updateFixtureInst(fixtureCtx.section.id, fixtureCtx.fx.id, { alignment: "left" })}
+                    onClick={() => setFixtureAlignment(fixtureCtx.fx, "left")}
                     className={`flex flex-col items-center gap-1 text-[11px] rounded-md py-1.5 border font-medium ${(fixtureCtx.fx.alignment || "left") === "left" ? "bg-amber-500 border-amber-500 text-slate-900" : "border-slate-200 text-slate-600 hover:bg-slate-50"}`}
                   >
                     <AlignLeft size={14} /> Left
                   </button>
                   <button
-                    onClick={() => updateFixtureInst(fixtureCtx.section.id, fixtureCtx.fx.id, { alignment: "spread" })}
+                    onClick={() => setFixtureAlignment(fixtureCtx.fx, "spread")}
                     className={`flex flex-col items-center gap-1 text-[11px] rounded-md py-1.5 border font-medium ${fixtureCtx.fx.alignment === "spread" ? "bg-amber-500 border-amber-500 text-slate-900" : "border-slate-200 text-slate-600 hover:bg-slate-50"}`}
                   >
                     <AlignCenter size={14} /> Spread
                   </button>
                   <button
-                    onClick={() => updateFixtureInst(fixtureCtx.section.id, fixtureCtx.fx.id, { alignment: "right" })}
+                    onClick={() => setFixtureAlignment(fixtureCtx.fx, "right")}
                     className={`flex flex-col items-center gap-1 text-[11px] rounded-md py-1.5 border font-medium ${fixtureCtx.fx.alignment === "right" ? "bg-amber-500 border-amber-500 text-slate-900" : "border-slate-200 text-slate-600 hover:bg-slate-50"}`}
                   >
                     <AlignRight size={14} /> Right
